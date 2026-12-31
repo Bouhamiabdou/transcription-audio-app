@@ -88,12 +88,21 @@ function exportTXT(text: string, filename: string) {
   URL.revokeObjectURL(url);
 }
 
+function escapeHtml(value: string) {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function exportPDF(text: string, filename: string) {
   const html = `<!DOCTYPE html>
 <html lang="fr">
 <head>
 <meta charset="UTF-8">
-<title>${filename}</title>
+<title>${escapeHtml(filename)}</title>
 <style>
   body { font-family: Arial, sans-serif; max-width: 800px; margin: 40px auto; padding: 0 20px; color: #222; line-height: 1.7; }
   h1 { font-size: 1.4em; border-bottom: 2px solid #2563eb; padding-bottom: 8px; color: #1e3a8a; }
@@ -104,7 +113,7 @@ function exportPDF(text: string, filename: string) {
 <body>
 <h1>Transcription Audio</h1>
 <div class="meta">Généré le ${new Date().toLocaleString("fr-FR")} | Application Transcription Audio</div>
-<p>${text.replace(/\n/g, "</p><p>")}</p>
+<p>${escapeHtml(text).replace(/\n/g, "</p><p>")}</p>
 </body>
 </html>`;
   const blob = new Blob([html], { type: "text/html;charset=utf-8" });
