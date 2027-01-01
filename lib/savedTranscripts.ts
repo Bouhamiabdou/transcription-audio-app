@@ -11,6 +11,9 @@ export type Segment = {
   part?: number; // partie d'où vient le passage (absent = même numéro que le passage)
   speaker?: number;
   isReviewed?: boolean;
+  // Pour les sous-titres : texte d'origine, et instants de ses mots en centièmes depuis `start`
+  source?: string;
+  times?: number[];
 };
 
 /** Nombre de parties déjà transcrites. */
