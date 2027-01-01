@@ -47,6 +47,13 @@ Une barre en bas de l'écran pilote l'écoute, et ces raccourcis marchent pendan
 
 Avec « Gemini mot à mot », les passages sont coupés aux pauses, après 25 à 50 secondes.
 
+## Sous-titres SRT
+
+Deux formats : vertical (2 lignes de 20 caractères, 3 secondes au plus) et horizontal (2 lignes
+de 40 caractères, 6 secondes au plus). Les coupures suivent la ponctuation et les pauses. Avec
+« Gemini mot à mot », le calage utilise l'instant de chaque mot, et les mots corrigés sont
+replacés entre leurs voisins. Avec les autres moteurs, il est estimé (`lib/subtitles.ts`).
+
 ## Sauvegarde automatique
 
 Les transcriptions, avec leurs corrections, et la dictée au micro sont gardées en
@@ -112,6 +119,7 @@ lib/speakers.ts                 suivi des voix d'une partie à l'autre
 lib/services.ts                 moteurs, requêtes et erreurs de Groq et Gemini
 components/SplitTab.tsx         onglet Découper
 lib/audioSource.ts              lecture WAV/MP3 par morceaux et découpage aux silences
+lib/subtitles.ts                sous-titres SRT
 lib/exportWord.ts               export .docx, sans dépendance
 public/manifest.json            configuration PWA
 ```

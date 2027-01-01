@@ -8,6 +8,7 @@ import {
 } from "@/lib/services";
 import { openAudio, planParts, speechWav, type AudioSource } from "@/lib/audioSource";
 import { SPEAKER_PART_SEC, formatTranscript, joinSamples, pickSamples, toSegments } from "@/lib/speakers";
+import { SUBTITLE_FORMATS, hasWordTimes, toSrt, type SubtitleFormat } from "@/lib/subtitles";
 import SplitTab from "@/components/SplitTab";
 import ReviewBar from "@/components/ReviewBar";
 import SavedList, { formatSavedAt } from "@/components/SavedList";
@@ -111,8 +112,8 @@ function formatDuration(seconds: number) {
   return h > 0 ? `${h}h${m.toString().padStart(2, "0")}m` : `${m}m${s.toString().padStart(2, "0")}s`;
 }
 
-function exportTXT(text: string, filename: string) {
-  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+function exportTXT(text: string, filename: string, type = "text/plain") {
+  const blob = new Blob([text], { type: `${type};charset=utf-8` });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -199,6 +200,7 @@ export default function TranscriptionApp() {
   const [isTrial, setIsTrial] = useState(false);
   const [wantsSpeakers, setWantsSpeakers] = useState(false);
   const [names, setNames] = useState<SpeakerNames>({});
+  const [showSubtitles, setShowSubtitles] = useState(false);
   const [active, setActive] = useState<number | null>(null); // passage en cours de relecture
   const [vocabulary, setVocabulary] = useState("");
   // Réglages et nombre de parties de la transcription affichée
@@ -678,6 +680,13 @@ export default function TranscriptionApp() {
     if (!player || pauseAtRef.current === null || player.currentTime < pauseAtRef.current) return;
     pauseAtRef.current = null;
     player.pause();
+  };
+
+  const exportSubtitles = (format: SubtitleFormat) => {
+    const duration = audioRef.current?.duration;
+    const srt = toSrt(segments, format, duration && Number.isFinite(duration) ? duration : null);
+    const name = documentName.replace(/\.[^.]+$/, "");
+    exportTXT(srt, `${name}_${SUBTITLE_FORMATS[format].suffix}.srt`, "application/x-subrip");
   };
 
   // ── Relecture ──────────────────────────────────────────────────────────────
@@ -1229,7 +1238,7 @@ export default function TranscriptionApp() {
                   {isComplete ? "✅ Transcription" : `📝 Partie ${doneParts}/${run?.parts.length}`}{" "}
                   — {fileTranscript.split(/\s+/).filter(Boolean).length} mots
                 </h3>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <button
                     onClick={() => exportTXT(fileTranscript, `${documentName}.txt`)}
                     className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
@@ -1249,6 +1258,13 @@ export default function TranscriptionApp() {
                     📑 PDF
                   </button>
                   <button
+                    onClick={() => setShowSubtitles(!showSubtitles)}
+                    aria-expanded={showSubtitles}
+                    className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
+                  >
+                    🎬 SRT
+                  </button>
+                  <button
                     onClick={() => navigator.clipboard.writeText(fileTranscript)}
                     className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
                   >
@@ -1256,6 +1272,31 @@ export default function TranscriptionApp() {
                   </button>
                 </div>
               </div>
+              {showSubtitles && (
+                <div className="bg-slate-800/40 border border-slate-700 rounded-lg p-3 space-y-2">
+                  <p className="text-sm text-slate-300">🎬 Sous-titres SRT</p>
+                  <div className="flex flex-wrap gap-2">
+                    {(Object.keys(SUBTITLE_FORMATS) as SubtitleFormat[]).map((format) => (
+                      <button
+                        key={format}
+                        onClick={() => exportSubtitles(format)}
+                        className="text-sm px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white transition-colors"
+                      >
+                        {SUBTITLE_FORMATS[format].title}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Les noms des voix ne sont pas inclus. Corrigez le texte avant d&apos;exporter.
+                  </p>
+                  {!hasWordTimes(segments) && (
+                    <p className="text-xs text-amber-300">
+                      ⚠️ Calage approximatif : l&apos;instant de chaque mot n&apos;est pas connu. Pour un calage précis,
+                      relancez la transcription avec « Gemini mot à mot ».
+                    </p>
+                  )}
+                </div>
+              )}
               <p className="text-xs text-slate-500">
                 Réécoutez chaque passage et corrigez le texte directement. Les exports reprennent vos corrections.{" "}
                 {isSaveFailing ? (

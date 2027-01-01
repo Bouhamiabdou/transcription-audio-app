@@ -7,6 +7,7 @@
  */
 import { SPEECH_RATE, type Range } from "@/lib/audioSource";
 import type { Segment } from "@/lib/savedTranscripts";
+import { packTimes } from "@/lib/subtitles";
 
 /** Mot reconnu, avec ce qui le suit (espace, ponctuation). Temps en secondes depuis le début de l'envoi. */
 export type Word = { text: string; label: string; start: number; end: number };
@@ -106,6 +107,7 @@ export function toSegments(
   const spoken = words.filter((word) => (word.start + word.end) / 2 >= lead - GAP_SEC / 2);
 
   const segments: Segment[] = [];
+  const pieces: { text: string; start: number; end: number }[][] = []; // mots de chaque passage
   let previousEnd = 0;
   for (const word of spoken) {
     const start = Math.min(length, Math.max(0, word.start - lead));
@@ -117,18 +119,23 @@ export function toSegments(
       last?.speaker === speaker &&
       duration < MAX_TURN_SEC &&
       !(duration > LONG_TURN_SEC && start - previousEnd >= PAUSE_SEC);
+    const piece = { text: word.text, start: part.range.start + start, end: part.range.start + end };
     if (last && isSameTurn) {
+      pieces[pieces.length - 1].push(piece);
       last.text += word.text;
       last.end = part.range.start + end;
     } else {
-      segments.push({
-        part: part.index, speaker, text: word.text, start: part.range.start + start, end: part.range.start + end,
-      });
+      pieces.push([piece]);
+      segments.push({ part: part.index, speaker, ...piece });
     }
     previousEnd = end;
   }
   if (segments.length === 0) return [{ part: part.index, text: "", ...part.range }];
-  return segments.map((segment) => ({ ...segment, text: segment.text.trim() }));
+  return segments.map((segment, i) => ({
+    ...segment,
+    text: segment.text.trim(),
+    ...packTimes(pieces[i], segment.start),
+  }));
 }
 
 /** Texte à exporter : un paragraphe par prise de parole, précédé du nom. */
