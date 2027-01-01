@@ -65,9 +65,6 @@ Next.js 15 · React 18 · Tailwind CSS · TypeScript
 
 ## À savoir avant de reprendre le projet
 
-- `public/manifest.json` déclare `/icon-192.png` et `/icon-512.png`, **qui ne sont
-  pas dans le dépôt**. L'installation en PWA fonctionnera sans icône propre tant
-  que ces deux fichiers n'auront pas été ajoutés.
 - L'onglet Microphone demande un navigateur compatible avec l'API Web Speech, comme
   Chrome ou Edge, et l'autorisation d'accès au micro.
 - `next lint` disparaît avec Next.js 16 : il faudra passer à la commande ESLint avant

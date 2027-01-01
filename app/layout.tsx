@@ -5,6 +5,7 @@ export const metadata: Metadata = {
   title: "Transcription Audio",
   description: "Transcrivez vos enregistrements audio en temps réel",
   manifest: "/manifest.json",
+  icons: { apple: "/icon-192.png" },
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
