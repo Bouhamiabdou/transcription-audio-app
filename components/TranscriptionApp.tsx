@@ -2,7 +2,11 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import { exportWord } from "@/lib/exportWord";
-import { GROQ_URL, GroqError, MAX_AUTO_WAIT_MS, formatWait, toGroqError } from "@/lib/groq";
+import {
+  ENGINES, MAX_AUTO_WAIT_MS, PROVIDERS, ServiceError, formatWait, transcribe,
+  type EngineId, type Provider, type SpokenLanguage,
+} from "@/lib/services";
+import { splitAtSilences } from "@/lib/splitAudio";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -13,12 +17,10 @@ type TranscriptEntry = {
   timestamp: Date;
 };
 
-type Language = {
+type Language = SpokenLanguage & {
   code: string;
   label: string;
   flag: string;
-  groqLang?: string;   // langue envoyée à Whisper (absente = détection automatique)
-  groqPrompt?: string; // indication donnée à Whisper
 };
 
 type Tab = "mic" | "file";
@@ -26,33 +28,36 @@ type Tab = "mic" | "file";
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const LANGUAGES: Language[] = [
-  { code: "fr-FR", label: "Français", flag: "🇫🇷", groqLang: "fr" },
-  { code: "en-US", label: "English", flag: "🇺🇸", groqLang: "en" },
+  { code: "fr-FR", label: "Français", flag: "🇫🇷", groqLang: "fr", geminiLang: "fr-FR" },
+  { code: "en-US", label: "English", flag: "🇺🇸", groqLang: "en", geminiLang: "en-US" },
   { code: "ar-SA", label: "العربية", flag: "🇸🇦", groqLang: "ar" },
   {
     // Détection automatique : la darija mêle arabe, français et amazigh
     code: "ar-MA",
     label: "Darija (MA)",
     flag: "🇲🇦",
+    isDarija: true,
     groqPrompt: "الدارجة المغربية، اللهجة المغربية، Darija marocaine, dialecte marocain",
   },
   { code: "es-ES", label: "Español", flag: "🇪🇸", groqLang: "es" },
-  { code: "de-DE", label: "Deutsch", flag: "🇩🇪", groqLang: "de" },
+  { code: "de-DE", label: "Deutsch", flag: "🇩🇪", groqLang: "de", geminiLang: "de-DE" },
 ];
 
-const GROQ_MODELS = { precise: "whisper-large-v3", fast: "whisper-large-v3-turbo" } as const;
-type Quality = keyof typeof GROQ_MODELS;
-
-const PART_SEC = 600; // 10 minutes → ~19 Mo de WAV par partie (Groq accepte ~25 Mo)
-const DIRECT_MAX_BYTES = 24 * 1024 * 1024; // en dessous, envoi sans conversion
+const TRIAL_SEC = 120;
+const DIRECT_MAX_BYTES = 24 * 1024 * 1024; // pour Groq : en dessous, envoi sans conversion
 const DIRECT_FORMATS = ["flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm"];
+
+/** Passage transcrit, que l'utilisateur peut réécouter et corriger. Temps en secondes. */
+type Segment = { start: number; end: number | null; text: string };
 
 /** Transcription en cours, conservée après une erreur pour pouvoir la reprendre. */
 type Job = {
-  total: number;
-  texts: string[]; // parties déjà transcrites, dans l'ordre
-  getPart: (index: number) => { blob: Blob; name: string };
+  parts: { start: number; end: number | null }[];
+  getAudio: (index: number) => { blob: Blob; name: string };
 };
+
+const formatPosition = (seconds: number) =>
+  `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 
 // ─── Speech Recognition interfaces ───────────────────────────────────────────
 
@@ -170,22 +175,31 @@ export default function TranscriptionApp() {
   const restartRef = useRef(false);
 
   // — File tab
-  const [groqApiKey, setGroqApiKey] = useState("");
+  const [apiKeys, setApiKeys] = useState<Record<Provider, string>>({ groq: "", gemini: "" });
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
-  const [fileProgress, setFileProgress] = useState(0);
   const [fileProgressText, setFileProgressText] = useState("");
-  const [fileTranscript, setFileTranscript] = useState("");
+  const [segments, setSegments] = useState<Segment[]>([]);
+  const [isEdited, setIsEdited] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
-  const [quality, setQuality] = useState<Quality>("precise");
-  const [parts, setParts] = useState({ done: 0, total: 0 });
+  const [engine, setEngine] = useState<EngineId>("gemini-literal");
+  const [isTrial, setIsTrial] = useState(false);
+  // Réglages et nombre de parties de la transcription affichée
+  const [run, setRun] = useState<{ total: number; engine: EngineId; isTrial: boolean } | null>(null);
   const [isWaiting, setIsWaiting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const jobRef = useRef<Job | null>(null);
   const stopRef = useRef(false);
+  const pauseAtRef = useRef<number | null>(null);
+
+  const provider = ENGINES[engine].provider;
+  const fileTranscript = segments.map((segment) => segment.text.trim()).filter(Boolean).join("\n");
+  const isComplete = run !== null && segments.length === run.total;
+  const canResume =
+    !isTranscribing && run !== null && !isComplete && run.engine === engine && run.isTrial === isTrial;
 
   // ── Keep languageRef in sync
   useEffect(() => {
@@ -212,11 +226,13 @@ export default function TranscriptionApp() {
     }
   }, [entries, interim]);
 
-  // ── Load saved Groq API key
+  // ── Relire les clés API de la session
   useEffect(() => {
     try {
-      const saved = sessionStorage.getItem("groq_key");
-      if (saved) setGroqApiKey(saved);
+      setApiKeys({
+        groq: sessionStorage.getItem(PROVIDERS.groq.storageKey) ?? "",
+        gemini: sessionStorage.getItem(PROVIDERS.gemini.storageKey) ?? "",
+      });
     } catch {}
   }, []);
 
@@ -304,39 +320,19 @@ export default function TranscriptionApp() {
     if (file) handleFileSelected(file);
   };
 
+  const confirmDiscard = () =>
+    !isEdited || window.confirm("Vos corrections seront perdues. Continuer ?");
+
   const handleFileSelected = (file: File) => {
-    if (isTranscribing) return;
+    if (isTranscribing || !confirmDiscard()) return;
     jobRef.current = null;
     setSelectedFile(file);
     setAudioUrl(URL.createObjectURL(file));
-    setFileTranscript("");
+    setSegments([]);
+    setIsEdited(false);
+    setRun(null);
     setFileError(null);
-    setFileProgress(0);
     setFileProgressText("");
-    setParts({ done: 0, total: 0 });
-  };
-
-  const sendPart = async (blob: Blob, name: string): Promise<string> => {
-    const lang = languageRef.current;
-    const form = new FormData();
-    form.append("file", blob, name);
-    form.append("model", GROQ_MODELS[quality]);
-    if (lang.groqLang) form.append("language", lang.groqLang);
-    if (lang.groqPrompt) form.append("prompt", lang.groqPrompt);
-    form.append("response_format", "text");
-
-    let res: Response;
-    try {
-      res = await fetch(GROQ_URL, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${groqApiKey.trim()}` },
-        body: form,
-      });
-    } catch {
-      throw new GroqError("Connexion à Groq impossible. Vérifiez votre accès à Internet.", 0);
-    }
-    if (!res.ok) throw await toGroqError(res);
-    return (await res.text()).trim();
   };
 
   /** Attend en affichant un compte à rebours. Renvoie false si l'utilisateur arrête. */
@@ -355,21 +351,21 @@ export default function TranscriptionApp() {
     }
   };
 
-  /** Envoie une partie et patiente si Groq le demande. Renvoie null si l'utilisateur arrête. */
+  /** Envoie une partie et patiente si le service le demande. Renvoie null si l'utilisateur arrête. */
   const transcribePart = async (job: Job, index: number): Promise<string | null> => {
-    const { blob, name } = job.getPart(index);
-    const label = `Partie ${index + 1}/${job.total}`;
+    const { blob, name } = job.getAudio(index);
+    const label = `Partie ${index + 1}/${job.parts.length}`;
     let failures = 0;
     for (;;) {
       if (stopRef.current) return null;
       setFileProgressText(`${label} : transcription…`);
       try {
-        return await sendPart(blob, name);
+        return await transcribe(engine, apiKeys[provider].trim(), blob, name, languageRef.current);
       } catch (err) {
-        if (!(err instanceof GroqError)) throw err;
+        if (!(err instanceof ServiceError)) throw err;
         if (err.status === 429 && err.retryMs !== null && err.retryMs <= MAX_AUTO_WAIT_MS) {
           // 2 s de marge, pour ne pas revenir juste avant la fin du délai
-          if (!(await waitFor(err.retryMs + 2000, `${label} : limite Groq atteinte, reprise`))) return null;
+          if (!(await waitFor(err.retryMs + 2000, `${label} : limite ${PROVIDERS[provider].name} atteinte, reprise`))) return null;
         } else if ((err.status === 0 || err.status >= 500) && failures < 2) {
           failures++;
           if (!(await waitFor(failures * 5000, `${label} : ${err.message} Nouvel essai`))) return null;
@@ -444,13 +440,18 @@ export default function TranscriptionApp() {
     });
 
   const prepareJob = async (file: File): Promise<Job> => {
+    const { partSec } = ENGINES[engine];
     // Petit fichier court dans un format accepté par Groq : envoi direct
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-    const direct: Job = { total: 1, texts: [], getPart: () => ({ blob: file, name: `audio.${ext}` }) };
-    const canSendDirectly = file.size <= DIRECT_MAX_BYTES && DIRECT_FORMATS.includes(ext);
+    const direct: Job = {
+      parts: [{ start: 0, end: null }],
+      getAudio: () => ({ blob: file, name: `audio.${ext}` }),
+    };
+    const canSendDirectly =
+      provider === "groq" && !isTrial && file.size <= DIRECT_MAX_BYTES && DIRECT_FORMATS.includes(ext);
     if (canSendDirectly) {
       const duration = await readDuration(file);
-      if (duration === null || duration <= PART_SEC) return direct;
+      if (duration === null || duration <= partSec) return direct;
     }
 
     setFileProgressText("Décodage audio en cours…");
@@ -467,15 +468,15 @@ export default function TranscriptionApp() {
 
     setFileProgressText("Conversion en mono 16 kHz…");
     const mono = await resampleToMono16k(decoded);
-    const samplesPerPart = PART_SEC * mono.sampleRate;
+    const rate = mono.sampleRate;
+    const samples = mono.getChannelData(0).subarray(0, isTrial ? TRIAL_SEC * rate : undefined);
+    const ranges = splitAtSilences(samples, rate, partSec);
     return {
-      total: Math.ceil(mono.length / samplesPerPart),
-      texts: [],
-      getPart: (index) => {
-        const start = index * samplesPerPart;
-        const length = Math.min(samplesPerPart, mono.length - start);
-        const part = new AudioBuffer({ length, numberOfChannels: 1, sampleRate: mono.sampleRate });
-        part.copyToChannel(mono.getChannelData(0).subarray(start, start + length), 0);
+      parts: ranges.map(({ start, end }) => ({ start: start / rate, end: end / rate })),
+      getAudio: (index) => {
+        const { start, end } = ranges[index];
+        const part = new AudioBuffer({ length: end - start, numberOfChannels: 1, sampleRate: rate });
+        part.copyToChannel(samples.subarray(start, end), 0);
         return { blob: audioBufferToWavBlob(part), name: `partie_${index + 1}.wav` };
       },
     };
@@ -483,41 +484,41 @@ export default function TranscriptionApp() {
 
   const runFileTranscription = async (resume: boolean) => {
     if (!selectedFile || isTranscribing) return;
-    if (!groqApiKey.trim()) {
-      setFileError("Entrez votre clé API Groq (gratuite sur console.groq.com).");
+    const key = apiKeys[provider].trim();
+    if (!key) {
+      setFileError(`Entrez votre clé API ${PROVIDERS[provider].name}.`);
       return;
     }
+    if (!resume && !confirmDiscard()) return;
 
     stopRef.current = false;
     setIsTranscribing(true);
     setFileError(null);
 
     try {
-      try { sessionStorage.setItem("groq_key", groqApiKey.trim()); } catch {}
+      try { sessionStorage.setItem(PROVIDERS[provider].storageKey, key); } catch {}
 
+      let done = segments.length;
       if (!resume || !jobRef.current) {
+        done = 0;
         jobRef.current = null;
-        setFileTranscript("");
-        setFileProgress(0);
-        setParts({ done: 0, total: 0 });
+        setSegments([]);
+        setIsEdited(false);
+        setRun(null);
         setFileProgressText("Lecture du fichier…");
         jobRef.current = await prepareJob(selectedFile);
+        setRun({ total: jobRef.current.parts.length, engine, isTrial });
       }
 
       const job = jobRef.current;
-      setParts({ done: job.texts.length, total: job.total });
-
-      while (job.texts.length < job.total) {
-        const text = await transcribePart(job, job.texts.length);
+      for (let index = done; index < job.parts.length; index++) {
+        const text = await transcribePart(job, index);
         if (text === null) {
           setFileProgressText("");
           return;
         }
-        job.texts.push(text);
         // Le texte obtenu s'affiche tout de suite et survit à une erreur
-        setFileTranscript(job.texts.join(" "));
-        setParts({ done: job.texts.length, total: job.total });
-        setFileProgress(Math.round((job.texts.length / job.total) * 100));
+        setSegments((previous) => [...previous, { ...job.parts[index], text }]);
       }
 
       jobRef.current = null; // libère l'audio décodé
@@ -530,14 +531,28 @@ export default function TranscriptionApp() {
     }
   };
 
-  const listenToPart = (index: number) => {
+  const listenTo = (start: number, end: number | null) => {
     const player = audioRef.current;
     if (!player) return;
-    player.currentTime = index * PART_SEC;
+    player.pause();
+    player.currentTime = start;
+    pauseAtRef.current = end;
     player.play().catch(() => {});
   };
 
-  const canResume = !isTranscribing && parts.total > 0 && parts.done < parts.total;
+  const pauseAtSegmentEnd = () => {
+    const player = audioRef.current;
+    if (!player || pauseAtRef.current === null || player.currentTime < pauseAtRef.current) return;
+    pauseAtRef.current = null;
+    player.pause();
+  };
+
+  const editSegment = (index: number, text: string) => {
+    setIsEdited(true);
+    setSegments((previous) => previous.map((segment, i) => (i === index ? { ...segment, text } : segment)));
+  };
+
+  const fileProgress = run ? Math.round((segments.length / run.total) * 100) : 0;
 
   // ─────────────────────────── LANGUAGE CHANGE ────────────────────────────────
 
@@ -763,9 +778,9 @@ export default function TranscriptionApp() {
           {/* API Key */}
           <div className="card p-4 space-y-2">
             <label className="text-sm font-medium text-slate-300 flex items-center gap-2">
-              🔑 Clé API Groq{" "}
+              🔑 Clé API {PROVIDERS[provider].name}{" "}
               <a
-                href="https://console.groq.com/keys"
+                href={PROVIDERS[provider].keyUrl}
                 target="_blank"
                 rel="noreferrer"
                 className="text-blue-400 text-xs hover:underline"
@@ -775,13 +790,18 @@ export default function TranscriptionApp() {
             </label>
             <input
               type="password"
-              value={groqApiKey}
-              onChange={(e) => setGroqApiKey(e.target.value)}
-              placeholder="gsk_…"
+              value={apiKeys[provider]}
+              onChange={(e) => setApiKeys({ ...apiKeys, [provider]: e.target.value })}
+              placeholder={PROVIDERS[provider].placeholder}
+              disabled={isTranscribing}
+              autoComplete="off"
               className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
             <p className="text-xs text-slate-500">
-              Whisper v3 via Groq — gratuit, rapide, multilingue. Clé stockée en session uniquement.
+              {provider === "gemini"
+                ? "L'audio est envoyé à Google. Avec l'offre gratuite, Google peut l'utiliser pour améliorer ses produits : évitez les enregistrements confidentiels."
+                : "L'audio est envoyé à Groq."}{" "}
+              Clé gardée dans cet onglet uniquement.
             </p>
           </div>
 
@@ -830,37 +850,38 @@ export default function TranscriptionApp() {
           {audioUrl && (
             <div className="card p-4 space-y-3">
               <span className="text-sm font-medium text-slate-300">🎧 Écouter le fichier</span>
-              <audio ref={audioRef} controls preload="metadata" src={audioUrl} className="w-full" />
+              <audio ref={audioRef} controls preload="metadata" src={audioUrl} onTimeUpdate={pauseAtSegmentEnd} className="w-full" />
             </div>
           )}
 
-          {/* Qualité */}
+          {/* Moteur */}
           <div className="card px-4 py-3 space-y-2">
-            <span className="text-sm text-slate-400">Qualité de transcription</span>
-            <div className="flex gap-2">
-              {([
-                ["fast", "⚡ Rapide", "whisper-turbo"],
-                ["precise", "🎯 Précis", "whisper-large-v3"],
-              ] as const).map(([value, title, model]) => (
+            <span className="text-sm text-slate-400">Moteur de transcription</span>
+            <div className="grid grid-cols-2 gap-2">
+              {(Object.keys(ENGINES) as EngineId[]).map((id) => (
                 <button
-                  key={value}
-                  onClick={() => setQuality(value)}
+                  key={id}
+                  onClick={() => setEngine(id)}
                   disabled={isTranscribing}
-                  aria-pressed={quality === value}
-                  className={`flex-1 py-2 rounded-lg text-sm font-medium transition-all disabled:opacity-60 ${
-                    quality === value ? "bg-blue-600 text-white" : "bg-slate-700 text-slate-400 hover:bg-slate-600"
+                  aria-pressed={engine === id}
+                  className={`py-2 px-1 rounded-lg text-sm font-medium transition-all disabled:opacity-60 ${
+                    engine === id ? "bg-blue-600 text-white" : "bg-slate-700 text-slate-400 hover:bg-slate-600"
                   }`}
                 >
-                  {title}
-                  <span className="block text-xs font-normal opacity-75">{model}</span>
+                  {ENGINES[id].title}
                 </button>
               ))}
             </div>
-            <p className="text-xs text-slate-500">
-              {quality === "fast"
-                ? "Plus rapide, légèrement moins précis."
-                : "Meilleure précision, recommandée pour l'arabe et la darija."}
-            </p>
+            <p className="text-xs text-slate-500">{ENGINES[engine].detail}</p>
+            <label className="flex items-center gap-2 text-sm text-slate-300 pt-1">
+              <input
+                type="checkbox"
+                checked={isTrial}
+                disabled={isTranscribing}
+                onChange={(e) => setIsTrial(e.target.checked)}
+              />
+              Essai : seulement les 2 premières minutes
+            </label>
           </div>
 
           {/* Language selection for file tab */}
@@ -886,9 +907,9 @@ export default function TranscriptionApp() {
             }`}
           >
             {isTranscribing
-              ? isWaiting ? "⏸️ En attente de Groq…" : "⏳ Transcription en cours…"
+              ? isWaiting ? "⏸️ En attente…" : "⏳ Transcription en cours…"
               : canResume
-                ? `▶️ Reprendre à la partie ${parts.done + 1}/${parts.total}`
+                ? `▶️ Reprendre à la partie ${segments.length + 1}/${run?.total}`
                 : "▶️ Démarrer la transcription"}
           </button>
           {canResume && (
@@ -913,9 +934,12 @@ export default function TranscriptionApp() {
                   style={{ width: `${fileProgress}%` }}
                 />
               </div>
-              {parts.total > 0 && (
+              {run && (
                 <div className="flex justify-between text-xs">
-                  <button onClick={() => listenToPart(parts.done)} className="text-blue-400 hover:underline">
+                  <button onClick={() => {
+                      const part = jobRef.current?.parts[segments.length];
+                      if (part) listenTo(part.start, part.end);
+                    }} className="text-blue-400 hover:underline">
                     🎧 Écouter la partie en cours
                   </button>
                   <button
@@ -942,14 +966,12 @@ export default function TranscriptionApp() {
           )}
 
           {/* File transcript result */}
-          {fileTranscript && (
+          {segments.length > 0 && (
             <div className="card p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-medium text-slate-300">
-                  {parts.done < parts.total
-                    ? `📝 Partie ${parts.done}/${parts.total}`
-                    : "✅ Transcription"}{" "}
-                  — {fileTranscript.split(/\s+/).length} mots
+                  {isComplete ? "✅ Transcription" : `📝 Partie ${segments.length}/${run?.total}`}{" "}
+                  — {fileTranscript.split(/\s+/).filter(Boolean).length} mots
                 </h3>
                 <div className="flex gap-2">
                   <button
@@ -978,9 +1000,29 @@ export default function TranscriptionApp() {
                   </button>
                 </div>
               </div>
-              <p dir="auto" className="text-sm text-slate-200 leading-relaxed whitespace-pre-wrap">
-                {fileTranscript}
+              <p className="text-xs text-slate-500">
+                Réécoutez chaque passage et corrigez le texte directement. Les exports reprennent vos corrections.
               </p>
+              {segments.map((segment, index) => (
+                <div key={index} className="space-y-1">
+                  <button
+                    onClick={() => listenTo(segment.start, segment.end)}
+                    className="text-xs text-blue-400 hover:underline"
+                  >
+                    🎧 {formatPosition(segment.start)}
+                    {segment.end !== null && ` – ${formatPosition(segment.end)}`}
+                  </button>
+                  <textarea
+                    dir="auto"
+                    aria-label={`Texte du passage ${index + 1}`}
+                    value={segment.text}
+                    placeholder="(aucune parole)"
+                    onChange={(e) => editSegment(index, e.target.value)}
+                    rows={Math.min(14, Math.max(2, Math.ceil(segment.text.length / 60)))}
+                    className="w-full bg-slate-800/60 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-200 leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              ))}
             </div>
           )}
         </main>
