@@ -26,6 +26,13 @@ Les clés API sont **celles de l'utilisateur**, saisies dans l'interface et gard
 committées et ne sont envoyées qu'au service concerné. Chaque utilisateur crée les siennes
 sur <https://aistudio.google.com/api-keys> (Gemini) et <https://console.groq.com/keys> (Groq).
 
+## Identification des voix
+
+Avec « Gemini mot à mot », l'application peut indiquer qui parle, par parties de 5 minutes.
+Gemini numérote les voix au hasard à chaque requête : chaque partie est donc précédée d'un
+court extrait de chaque voix déjà connue, retiré ensuite du texte (`lib/speakers.ts`). Les
+noms et l'attribution de chaque passage sont modifiables.
+
 ## Sauvegarde automatique
 
 Les transcriptions, avec leurs corrections, et la dictée au micro sont gardées en
@@ -87,6 +94,7 @@ npm run lint                 # ESLint
 ```
 app/page.tsx                    point d'entrée (5 lignes, monte le composant)
 components/TranscriptionApp.tsx  toute l'application (~1000 lignes)
+lib/speakers.ts                 suivi des voix d'une partie à l'autre
 lib/services.ts                 moteurs, requêtes et erreurs de Groq et Gemini
 components/SplitTab.tsx         onglet Découper
 lib/audioSource.ts              lecture WAV/MP3 par morceaux et découpage aux silences

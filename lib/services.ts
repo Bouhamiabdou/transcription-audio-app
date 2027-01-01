@@ -1,3 +1,5 @@
+import type { Word } from "@/lib/speakers";
+
 export type Provider = "groq" | "gemini";
 
 export const ENGINES = {
@@ -183,8 +185,72 @@ function toBase64(blob: Blob): Promise<string> {
 
 type Interaction = {
   status?: string;
-  steps?: { type: string; content?: { type: string; text?: string }[] }[];
+  steps?: { type: string; content?: OutputContent[] }[];
 };
+
+type OutputContent = {
+  type: string;
+  text?: string;
+  annotations?: {
+    type: string;
+    text?: string;
+    speaker?: string;
+    start_offset?: string; // « 1.250s »
+    end_offset?: string;
+    start_index?: number; // position dans le texte, en octets UTF-8
+  }[];
+};
+
+async function requestGemini(key: string, body: object): Promise<OutputContent[]> {
+  const res = await post("gemini", "https://generativelanguage.googleapis.com/v1beta/interactions", {
+    headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
+    // store: false → demande à Google de ne pas conserver l'échange
+    body: JSON.stringify({ store: false, ...body }),
+  });
+  const data: Interaction = await res.json();
+  if (data.status && data.status !== "completed") {
+    throw new ServiceError("Gemini n'a pas terminé cette partie. Réessayez ou choisissez un autre moteur.", 422);
+  }
+  return (data.steps ?? []).filter((step) => step.type === "model_output").flatMap((step) => step.content ?? []);
+}
+
+/** Transcription mot à mot, avec l'instant et la voix de chaque mot. */
+export async function transcribeWords(
+  key: string, audio: Blob, lang: SpokenLanguage, vocabulary: string[]
+): Promise<Word[]> {
+  const contents = await requestGemini(key, {
+    model: ENGINES["gemini-literal"].model,
+    input: [{ type: "audio", data: await toBase64(audio), mime_type: "audio/wav" }],
+    generation_config: {
+      transcription_config: {
+        mode: { type: "verbatim", diarization_mode: "speaker", timestamp_granularities: ["word"] },
+        language_codes: lang.geminiLang ? [lang.geminiLang] : [],
+        ...(vocabulary.length > 0 && { custom_vocabulary: vocabulary }),
+      },
+    },
+  });
+
+  const words: Word[] = [];
+  for (const { text = "", annotations = [] } of contents) {
+    const found = annotations.filter((note) => note.type === "word_info");
+    if (text.trim() && (found.length === 0 || found.some((note) => !note.start_offset || !note.end_offset))) {
+      throw new ServiceError("Gemini n'a pas indiqué les voix pour cette partie. Décochez l'identification des voix.", 422);
+    }
+    const bytes = new TextEncoder().encode(text);
+    const hasPositions = found.every((note) => note.start_index !== undefined);
+    found.forEach((note, i) => {
+      // Jusqu'au mot suivant, pour garder la ponctuation et les espaces
+      const piece = hasPositions
+        ? new TextDecoder().decode(bytes.slice(i === 0 ? 0 : note.start_index, found[i + 1]?.start_index))
+        : `${note.text ?? ""} `;
+      const start = parseFloat(note.start_offset ?? "0");
+      words.push({
+        text: piece, label: note.speaker ?? "", start, end: Math.max(start, parseFloat(note.end_offset ?? "0")),
+      });
+    });
+  }
+  return words;
+}
 
 async function sendToGemini(
   engine: EngineId, key: string, audio: Blob, lang: SpokenLanguage, vocabulary: string[]
@@ -210,21 +276,8 @@ async function sendToGemini(
   const input: object[] = [{ type: "audio", data: await toBase64(audio), mime_type: "audio/wav" }];
   if (engine === "gemini-guided") input.push({ type: "text", text: "Transcris cet enregistrement mot à mot." });
 
-  const res = await post("gemini", "https://generativelanguage.googleapis.com/v1beta/interactions", {
-    headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
-    // store: false → demande à Google de ne pas conserver l'échange
-    body: JSON.stringify({ model: ENGINES[engine].model, store: false, input, ...options }),
-  });
-  const data: Interaction = await res.json();
-  if (data.status && data.status !== "completed") {
-    throw new ServiceError("Gemini n'a pas terminé cette partie. Réessayez ou choisissez un autre moteur.", 422);
-  }
-  const text = (data.steps ?? [])
-    .filter((step) => step.type === "model_output")
-    .flatMap((step) => step.content ?? [])
-    .map((content) => content.text ?? "")
-    .join("")
-    .trim();
+  const contents = await requestGemini(key, { model: ENGINES[engine].model, input, ...options });
+  const text = contents.map((content) => content.text ?? "").join("").trim();
   return text === "[silence]" ? "" : text;
 }
 
