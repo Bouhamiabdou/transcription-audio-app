@@ -9,6 +9,7 @@ import {
 import { openAudio, planParts, speechWav, type AudioSource } from "@/lib/audioSource";
 import { SPEAKER_PART_SEC, formatTranscript, joinSamples, pickSamples, toSegments } from "@/lib/speakers";
 import SplitTab from "@/components/SplitTab";
+import ReviewBar from "@/components/ReviewBar";
 import SavedList, { formatSavedAt } from "@/components/SavedList";
 import {
   countDone, deleteSaved, listSaved, saveTranscript,
@@ -198,6 +199,7 @@ export default function TranscriptionApp() {
   const [isTrial, setIsTrial] = useState(false);
   const [wantsSpeakers, setWantsSpeakers] = useState(false);
   const [names, setNames] = useState<SpeakerNames>({});
+  const [active, setActive] = useState<number | null>(null); // passage en cours de relecture
   const [vocabulary, setVocabulary] = useState("");
   // Réglages et nombre de parties de la transcription affichée
   const [run, setRun] = useState<Run | null>(null);
@@ -428,6 +430,7 @@ export default function TranscriptionApp() {
     setAudioUrl(URL.createObjectURL(file));
     setSegments([]);
     setNames({});
+    setActive(null);
     setIsEdited(false);
     setRun(null);
     setFileError(null);
@@ -442,6 +445,7 @@ export default function TranscriptionApp() {
     setAudioUrl(null);
     setRun(item.run);
     setSegments(item.segments);
+    setActive(null);
     setIsEdited(item.isEdited);
     setNames(item.names ?? {});
     setWantsSpeakers(!!item.run.hasSpeakers);
@@ -492,6 +496,16 @@ export default function TranscriptionApp() {
     const key = apiKeys[provider].trim();
     const terms = parseVocabulary(vocabulary);
     const range = job.parts[index];
+    if (engine === "gemini-literal" && job.source && !hasSpeakers) {
+      const { blob } = await job.getAudio(index);
+      const words = await withRetries(job, index, () =>
+        transcribeWords(key, blob, languageRef.current, terms, false)
+      );
+      if (words === null) return null;
+      if (typeof words === "string") return [{ ...range, part: index, text: words }];
+      const whole = { start: range.start, end: range.end ?? job.source.duration };
+      return toSegments(words, { index, range: whole }, [], undefined, false);
+    }
     if (!hasSpeakers || !job.source) {
       const { blob, name } = await job.getAudio(index);
       const text = await withRetries(job, index, () =>
@@ -507,8 +521,9 @@ export default function TranscriptionApp() {
     const whole = { start: range.start, end: range.end ?? source.duration };
     const { audio, windows, lead } = joinSamples(clips, await source.samples(whole));
     const blob = speechWav(audio);
-    const words = await withRetries(job, index, () => transcribeWords(key, blob, languageRef.current, terms));
-    return words && toSegments(words, { index, range: whole }, known, samples, windows, lead);
+    const words = await withRetries(job, index, () => transcribeWords(key, blob, languageRef.current, terms, true));
+    if (words === null || typeof words === "string") return null;
+    return toSegments(words, { index, range: whole }, known, { samples, windows, lead });
   };
 
   /** Lance une requête et patiente si le service le demande. Renvoie null si l'utilisateur arrête. */
@@ -610,6 +625,7 @@ export default function TranscriptionApp() {
         segmentsRef.current = [];
         setSegments([]);
         setNames({});
+        setActive(null);
         setIsEdited(false);
         setRun(null);
         setFileProgressText("Lecture du fichier…");
@@ -663,6 +679,43 @@ export default function TranscriptionApp() {
     pauseAtRef.current = null;
     player.pause();
   };
+
+  // ── Relecture ──────────────────────────────────────────────────────────────
+
+  const goTo = (index: number) => {
+    const segment = segments[index];
+    if (!segment) return;
+    setActive(index);
+    const field = document.getElementById(`segment-${index}`);
+    field?.focus({ preventScroll: true });
+    field?.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (audioUrl) listenTo(segment.start, segment.end);
+  };
+
+  const firstToReview = () => {
+    const index = segments.findIndex((segment) => !segment.isReviewed);
+    return index === -1 ? 0 : index;
+  };
+
+  const toggleReview = () => {
+    const player = audioRef.current;
+    if (!player || !audioUrl) return;
+    if (!player.paused) return player.pause();
+    if (active === null) return goTo(firstToReview());
+    const { start, end } = segments[active];
+    const isInside = player.currentTime >= start && player.currentTime < (end ?? Infinity) - 0.1;
+    listenTo(isInside ? player.currentTime : start, end);
+  };
+
+  const validateSegment = () => {
+    if (active === null) return goTo(firstToReview());
+    setSegments((previous) => previous.map((item, i) => (i === active ? { ...item, isReviewed: true } : item)));
+    if (active + 1 < segments.length) goTo(active + 1);
+    else audioRef.current?.pause();
+  };
+
+  const moveTo = (step: 1 | -1) =>
+    goTo(active === null ? firstToReview() : Math.min(segments.length - 1, Math.max(0, active + step)));
 
   const editSegment = (index: number, change: Partial<Segment>) => {
     setIsEdited(true);
@@ -1247,7 +1300,10 @@ export default function TranscriptionApp() {
                 </div>
               )}
               {segments.map((segment, index) => (
-                <div key={index} className="space-y-1">
+                <div
+                  key={index}
+                  className={`space-y-1 rounded-lg p-2 -mx-2 ${active === index ? "bg-blue-950/40 ring-1 ring-blue-700" : ""}`}
+                >
                   {segment.speaker !== undefined && (
                     <select
                       aria-label={`Voix du passage ${index + 1}`}
@@ -1261,13 +1317,29 @@ export default function TranscriptionApp() {
                     </select>
                   )}
                   <button
-                    onClick={() => listenTo(segment.start, segment.end)}
+                    onClick={() => {
+                      setActive(index);
+                      listenTo(segment.start, segment.end);
+                    }}
                     className="text-xs text-blue-400 hover:underline"
                   >
                     🎧 {formatPosition(segment.start)}
                     {segment.end !== null && ` – ${formatPosition(segment.end)}`}
                   </button>
+                  <button
+                    onClick={() =>
+                      setSegments((previous) =>
+                        previous.map((item, i) => (i === index ? { ...item, isReviewed: !item.isReviewed } : item))
+                      )
+                    }
+                    aria-pressed={!!segment.isReviewed}
+                    className={`float-right text-xs ${segment.isReviewed ? "text-green-400" : "text-slate-500 hover:text-white"}`}
+                  >
+                    {segment.isReviewed ? "✓ Relu" : "À relire"}
+                  </button>
                   <textarea
+                    id={`segment-${index}`}
+                    onFocus={() => setActive(index)}
                     dir="auto"
                     aria-label={`Texte du passage ${index + 1}`}
                     value={segment.text}
@@ -1281,6 +1353,22 @@ export default function TranscriptionApp() {
             </div>
           )}
         </main>
+      )}
+
+      {activeTab === "file" && segments.length > 0 && !showLangModal && (
+        <>
+          <div className="h-32" />
+          <ReviewBar
+            audioRef={audioRef}
+            hasAudio={!!audioUrl}
+            active={active}
+            total={segments.length}
+            reviewed={segments.filter((segment) => segment.isReviewed).length}
+            onToggle={toggleReview}
+            onMove={moveTo}
+            onValidate={validateSegment}
+          />
+        </>
       )}
 
       {/* ══════════════════════ SPLIT TAB ═════════════════════════════════ */}

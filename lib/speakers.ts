@@ -19,10 +19,11 @@ const SAMPLE_SEC = 8;
 const MIN_SAMPLE_SEC = 2;
 const GAP_SEC = 1;
 
-// Un long monologue est coupé en passages plus faciles à relire
-const LONG_TURN_SEC = 45;
-const MAX_TURN_SEC = 90;
-const PAUSE_SEC = 0.5;
+// Un long monologue est coupé en passages plus faciles à relire : à la première pause après
+// `LONG_TURN_SEC`, et au plus tard après `MAX_TURN_SEC`
+const LONG_TURN_SEC = 25;
+const MAX_TURN_SEC = 50;
+const PAUSE_SEC = 0.4;
 
 export type VoiceSample = { speaker: number; range: Range };
 
@@ -93,9 +94,10 @@ export function toSegments(
   words: Word[],
   part: { index: number; range: Range },
   known: Segment[],
-  samples: VoiceSample[],
-  windows: Range[],
-  lead: number
+  { samples, windows, lead }: { samples: VoiceSample[]; windows: Range[]; lead: number } = {
+    samples: [], windows: [], lead: 0,
+  },
+  hasSpeakers = true
 ): Segment[] {
   const nextSpeaker = Math.max(-1, ...known.map(({ speaker }) => speaker ?? -1)) + 1;
   const speakers = matchLabels(words, samples, windows, lead, nextSpeaker);
@@ -108,7 +110,7 @@ export function toSegments(
   for (const word of spoken) {
     const start = Math.min(length, Math.max(0, word.start - lead));
     const end = Math.min(length, Math.max(start, word.end - lead));
-    const speaker = speakers.get(word.label);
+    const speaker = hasSpeakers ? speakers.get(word.label) : undefined;
     const last = segments.at(-1);
     const duration = last ? start - (last.start - part.range.start) : 0;
     const isSameTurn =

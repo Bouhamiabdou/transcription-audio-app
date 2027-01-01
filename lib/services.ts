@@ -214,16 +214,23 @@ async function requestGemini(key: string, body: object): Promise<OutputContent[]
   return (data.steps ?? []).filter((step) => step.type === "model_output").flatMap((step) => step.content ?? []);
 }
 
-/** Transcription mot à mot, avec l'instant et la voix de chaque mot. */
+/**
+ * Transcription mot à mot, avec l'instant de chaque mot, et sa voix si `withSpeakers`.
+ * Sans les instants, renvoie le texte seul.
+ */
 export async function transcribeWords(
-  key: string, audio: Blob, lang: SpokenLanguage, vocabulary: string[]
-): Promise<Word[]> {
+  key: string, audio: Blob, lang: SpokenLanguage, vocabulary: string[], withSpeakers: boolean
+): Promise<Word[] | string> {
   const contents = await requestGemini(key, {
     model: ENGINES["gemini-literal"].model,
     input: [{ type: "audio", data: await toBase64(audio), mime_type: "audio/wav" }],
     generation_config: {
       transcription_config: {
-        mode: { type: "verbatim", diarization_mode: "speaker", timestamp_granularities: ["word"] },
+        mode: {
+          type: "verbatim",
+          timestamp_granularities: ["word"],
+          ...(withSpeakers && { diarization_mode: "speaker" }),
+        },
         language_codes: lang.geminiLang ? [lang.geminiLang] : [],
         ...(vocabulary.length > 0 && { custom_vocabulary: vocabulary }),
       },
@@ -234,6 +241,7 @@ export async function transcribeWords(
   for (const { text = "", annotations = [] } of contents) {
     const found = annotations.filter((note) => note.type === "word_info");
     if (text.trim() && (found.length === 0 || found.some((note) => !note.start_offset || !note.end_offset))) {
+      if (!withSpeakers) return contents.map((content) => content.text ?? "").join("").trim();
       throw new ServiceError("Gemini n'a pas indiqué les voix pour cette partie. Décochez l'identification des voix.", 422);
     }
     const bytes = new TextEncoder().encode(text);
@@ -245,7 +253,7 @@ export async function transcribeWords(
         : `${note.text ?? ""} `;
       const start = parseFloat(note.start_offset ?? "0");
       words.push({
-        text: piece, label: note.speaker ?? "", start, end: Math.max(start, parseFloat(note.end_offset ?? "0")),
+        text: piece, label: withSpeakers ? note.speaker ?? "" : "", start, end: Math.max(start, parseFloat(note.end_offset ?? "0")),
       });
     });
   }
