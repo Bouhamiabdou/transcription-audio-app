@@ -26,6 +26,13 @@ Les clés API sont **celles de l'utilisateur**, saisies dans l'interface et gard
 committées et ne sont envoyées qu'au service concerné. Chaque utilisateur crée les siennes
 sur <https://aistudio.google.com/api-keys> (Gemini) et <https://console.groq.com/keys> (Groq).
 
+## Sauvegarde automatique
+
+Les transcriptions, avec leurs corrections, et la dictée au micro sont gardées en
+`localStorage` à chaque changement. Une transcription rouverte peut être reprise à la partie
+manquante, après avoir choisi à nouveau le même fichier : le son n'est pas enregistré.
+Effacer les données du navigateur les supprime, et elles ne suivent pas sur un autre appareil.
+
 ## Darija
 
 Whisper traite la darija comme de l'arabe et remplace souvent des mots par de l'arabe
@@ -48,7 +55,7 @@ Avec Groq, un fichier de moins de 24 Mo et de 10 minutes au plus part tel quel.
 Le texte s'affiche partie par partie. Quand une limite d'usage est atteinte (30 minutes
 d'audio par heure avec l'offre gratuite de Groq, constaté en janvier 2027), l'application
 attend le délai indiqué puis reprend toute seule. Après une erreur ou un arrêt, elle
-reprend à la partie manquante, tant que l'onglet reste ouvert.
+reprend à la partie manquante.
 
 ## Onglet Découper
 
