@@ -10,6 +10,7 @@ export type Segment = {
   text: string;
   part?: number; // partie d'où vient le passage (absent = même numéro que le passage)
   speaker?: number;
+  isReviewed?: boolean;
 };
 
 /** Nombre de parties déjà transcrites. */

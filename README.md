@@ -33,6 +33,20 @@ Gemini numérote les voix au hasard à chaque requête : chaque partie est donc 
 court extrait de chaque voix déjà connue, retiré ensuite du texte (`lib/speakers.ts`). Les
 noms et l'attribution de chaque passage sont modifiables.
 
+## Relecture
+
+Une barre en bas de l'écran pilote l'écoute, et ces raccourcis marchent pendant la saisie :
+
+| Touches | Action |
+|---|---|
+| Échap | Écouter ou mettre en pause |
+| Alt + ← / → | Reculer / avancer de 5 secondes |
+| Alt + ↑ / ↓ | Accélérer / ralentir |
+| Ctrl + Entrée | Marquer comme relu et passer au suivant |
+| Ctrl + ↑ / ↓ | Passage précédent / suivant |
+
+Avec « Gemini mot à mot », les passages sont coupés aux pauses, après 25 à 50 secondes.
+
 ## Sauvegarde automatique
 
 Les transcriptions, avec leurs corrections, et la dictée au micro sont gardées en
