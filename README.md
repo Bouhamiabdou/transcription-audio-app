@@ -56,6 +56,11 @@ Découpe un long enregistrement en fichiers à écouter, télécharger ou transc
 sont coupés sans réencodage ; les autres formats sont produits en WAV mono 16 kHz. Tout se
 passe dans le navigateur : aucun fichier n'est envoyé.
 
+Un WAV dont le début est effacé peut y être réparé. L'application devine la précision et le
+nombre de canaux d'après les données, propose un extrait à écouter, puis reconstruit
+l'en-tête. La fréquence ne peut pas être devinée : 48 kHz est proposé par défaut. Un fichier
+entièrement vide n'est pas récupérable.
+
 ## Lancer en local
 
 ```bash
