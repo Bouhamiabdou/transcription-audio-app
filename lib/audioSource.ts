@@ -56,22 +56,50 @@ function wavHeader(format: Uint8Array<ArrayBuffer>, dataBytes: number): ArrayBuf
   return header;
 }
 
-/** Encode des échantillons mono 16 kHz en WAV 16 bits. */
-export function speechWav(samples: Float32Array): Blob {
+function pcmFormat(rate: number, channels: number, bits: number): Uint8Array<ArrayBuffer> {
   const format = new Uint8Array(16);
   const view = new DataView(format.buffer);
+  const block = (channels * bits) / 8;
   view.setUint16(0, 1, true); // PCM
-  view.setUint16(2, 1, true); // mono
-  view.setUint32(4, SPEECH_RATE, true);
-  view.setUint32(8, SPEECH_RATE * 2, true);
-  view.setUint16(12, 2, true);
-  view.setUint16(14, 16, true);
+  view.setUint16(2, channels, true);
+  view.setUint32(4, rate, true);
+  view.setUint32(8, rate * block, true);
+  view.setUint16(12, block, true);
+  view.setUint16(14, bits, true);
+  return format;
+}
+
+/** Encode des échantillons mono 16 kHz en WAV 16 bits. */
+export function speechWav(samples: Float32Array): Blob {
   const pcm = new DataView(new ArrayBuffer(samples.length * 2));
   for (let i = 0; i < samples.length; i++) {
     const s = Math.max(-1, Math.min(1, samples[i]));
     pcm.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
   }
-  return new Blob([wavHeader(format, pcm.byteLength), pcm.buffer], { type: "audio/wav" });
+  return new Blob([wavHeader(pcmFormat(SPEECH_RATE, 1, 16), pcm.byteLength), pcm.buffer], { type: "audio/wav" });
+}
+
+/** Son non compressé, de `start` à `start + bytes` : des blocs de taille fixe, que l'on peut couper partout. */
+function pcmSource(file: Blob, format: Uint8Array<ArrayBuffer>, start: number, bytes: number): AudioSource {
+  const info = new DataView(format.buffer);
+  const rate = info.getUint32(4, true);
+  const block = info.getUint16(12, true);
+  const blocks = Math.floor(bytes / block);
+  const slice = ({ start: from, end: to }: Range) => {
+    const first = Math.min(blocks, Math.round(from * rate));
+    const last = Math.min(blocks, Math.round(to * rate));
+    return new Blob(
+      [wavHeader(format, (last - first) * block), file.slice(start + first * block, start + last * block)],
+      { type: "audio/wav" }
+    );
+  };
+  return {
+    duration: blocks / rate,
+    extension: "wav",
+    isLossless: true,
+    slice,
+    samples: (range) => decodeMono(slice(range)),
+  };
 }
 
 // ─── WAV ──────────────────────────────────────────────────────────────────────
@@ -99,28 +127,11 @@ async function openWav(file: Blob): Promise<AudioSource | null> {
       const codec = info.getUint16(0, true);
       const rate = info.getUint32(4, true);
       const block = info.getUint16(12, true);
-      // PCM, flottant ou « extensible » : des blocs de taille fixe, que l'on peut couper partout
+      // PCM, flottant ou « extensible »
       if (![1, 3, 0xfffe].includes(codec) || !rate || !block) return null;
       // Taille absente ou fausse : enregistrement interrompu, ou fichier de plus de 4 Go
       const available = file.size - start;
-      const dataBytes = size === 0 || size > available ? available : size;
-      const blocks = Math.floor(dataBytes / block);
-      const wavFormat = format;
-      const slice = ({ start: from, end: to }: Range) => {
-        const first = Math.min(blocks, Math.round(from * rate));
-        const last = Math.min(blocks, Math.round(to * rate));
-        const bytes = (last - first) * block;
-        return new Blob([wavHeader(wavFormat, bytes), file.slice(start + first * block, start + last * block)], {
-          type: "audio/wav",
-        });
-      };
-      return {
-        duration: blocks / rate,
-        extension: "wav",
-        isLossless: true,
-        slice,
-        samples: (range) => decodeMono(slice(range)),
-      };
+      return pcmSource(file, format, start, size === 0 || size > available ? available : size);
     }
     offset = start + size + (size % 2);
   }
@@ -253,24 +264,120 @@ async function isBlank(file: Blob): Promise<boolean> {
   return true;
 }
 
-/** Aucun format audio ne commence par des zéros : le fichier est vide, ou son début a été effacé. */
-async function rejectDamaged(file: Blob) {
-  if (file.size > 0 && !(await isBlank(file.slice(0, 64 * 1024)))) return;
-  if (await isBlank(file)) {
-    throw new Error(
-      "Ce fichier est vide : il ne contient aucun son. L'enregistrement ou la copie a échoué. " +
-        "Vérifiez l'original sur l'enregistreur, ou l'autre piste si l'appareil en crée deux (Tr1 et Tr2)."
+export type RawFormat = { rate: number; channels: 1 | 2; bits: 16 | 24 };
+
+/** Fichier WAV dont le début est illisible, mais qui contient encore du son. */
+export class DamagedWavError extends Error {
+  constructor(readonly guess: RawFormat, readonly isSure: boolean) {
+    super(
+      "Le début de ce fichier est abîmé, mais la suite contient des données. " +
+        "Ouvrez-le dans l'onglet Découper pour essayer de le réparer."
     );
+    this.name = "DamagedWavError";
   }
-  throw new Error(
-    "Le début de ce fichier est effacé, mais la suite contient des données. " +
-      "Un outil de réparation audio peut parfois le récupérer. Gardez bien l'original."
-  );
+}
+
+async function firstNonZero(file: Blob): Promise<number> {
+  const CHUNK = 4 * 1024 * 1024;
+  for (let offset = 0; offset < file.size; offset += CHUNK) {
+    const bytes = new Uint8Array(await file.slice(offset, offset + CHUNK).arrayBuffer());
+    const index = bytes.findIndex((byte) => byte !== 0);
+    if (index >= 0) return offset + index;
+  }
+  return file.size;
+}
+
+/**
+ * Devine la taille, l'alignement et le nombre de canaux des échantillons. Un son lu avec les
+ * bons réglages varie peu d'un échantillon au suivant ; avec les mauvais, il ressemble à du
+ * bruit. La fréquence, elle, ne se voit pas dans les données.
+ */
+async function guessFormat(file: Blob) {
+  const WINDOW = 96 * 1024;
+  const WINDOWS = 24;
+  const begin = await firstNonZero(file);
+  const views: DataView[] = [];
+  for (let i = 0; i < WINDOWS; i++) {
+    // Position multiple de 12, pour que l'alignement soit le même dans toutes les fenêtres
+    const at = Math.floor((begin + ((file.size - begin) * (i + 0.5)) / WINDOWS) / 12) * 12;
+    views.push(new DataView(await file.slice(at, at + WINDOW).arrayBuffer()));
+  }
+
+  let best = { bits: 24 as 16 | 24, phase: 0, channels: 1 as 1 | 2, roughness: Infinity };
+  for (const bits of [16, 24] as const) {
+    const size = bits / 8;
+    for (let phase = 0; phase < size; phase++) {
+      const scores: { roughness: number; isStereo: boolean }[] = [];
+      for (const view of views) {
+        const count = Math.floor((view.byteLength - phase) / size);
+        const samples = new Float32Array(Math.max(0, count));
+        let mean = 0;
+        for (let i = 0; i < count; i++) {
+          const at = phase + i * size;
+          samples[i] = bits === 16 ? view.getInt16(at, true) : view.getInt8(at + 2) * 65536 + view.getUint16(at, true);
+          mean += samples[i] / count;
+        }
+        let energy = 0;
+        let even = 0; // écart entre un échantillon pair et le suivant
+        let odd = 0;
+        let skip = 0; // écart entre un échantillon et le deuxième qui suit
+        for (let i = 0; i + 2 < count; i++) {
+          energy += (samples[i] - mean) ** 2;
+          const step = (samples[i + 1] - samples[i]) ** 2;
+          if (i % 2) odd += step;
+          else even += step;
+          skip += (samples[i + 2] - samples[i]) ** 2;
+        }
+        if (energy === 0) continue;
+        const next = even + odd;
+        // En stéréo, les échantillons voisins appartiennent à deux canaux différents
+        const isStereo = next > skip * 0.8 || Math.abs(even - odd) > next * 0.2;
+        scores.push({ roughness: Math.min(next, skip) / (2 * energy), isStereo });
+      }
+      if (scores.length === 0) continue;
+      scores.sort((a, b) => a.roughness - b.roughness);
+      const roughness = scores[Math.floor(scores.length / 2)].roughness;
+      if (roughness < best.roughness) {
+        const stereo = scores.filter((score) => score.isStereo).length;
+        best = { bits, phase, channels: stereo > scores.length / 2 ? 2 : 1, roughness };
+      }
+    }
+  }
+  return { begin, ...best };
+}
+
+/** Reconstruit un WAV abîmé avec les réglages donnés, sans modifier le fichier d'origine. */
+export async function repairWav(file: Blob, { rate, channels, bits }: RawFormat): Promise<AudioSource> {
+  const guess = await guessFormat(file);
+  const size = bits / 8;
+  const phase = bits === guess.bits ? guess.phase : 0;
+  const start = Math.ceil((guess.begin - phase) / size) * size + phase;
+  return pcmSource(file, pcmFormat(rate, channels, bits), start, file.size - start);
+}
+
+async function rejectDamaged(file: Blob): Promise<never> {
+  const { bits, channels, roughness } = await guessFormat(file);
+  throw new DamagedWavError({ rate: 48000, channels, bits }, roughness < 0.5);
 }
 
 export async function openAudio(file: Blob): Promise<AudioSource> {
-  await rejectDamaged(file);
-  return (await openWav(file)) ?? (await openMp3(file)) ?? (await openDecoded(file));
+  const isWav = file instanceof File && /\.wav$/i.test(file.name);
+  // Aucun format audio ne commence par des zéros : le fichier est vide, ou son début est effacé
+  if (await isBlank(file.slice(0, 64 * 1024))) {
+    if (await isBlank(file)) {
+      throw new Error(
+        "Ce fichier est vide : il ne contient aucun son. L'enregistrement ou la copie a échoué. " +
+          "Vérifiez l'original sur l'enregistreur, ou l'autre piste si l'appareil en crée deux (Tr1 et Tr2)."
+      );
+    }
+    await rejectDamaged(file);
+  }
+  const wav = await openWav(file);
+  if (wav) return wav;
+  if (!isWav) return (await openMp3(file)) ?? (await openDecoded(file));
+  // WAV compressé, ou autre format mal nommé ; un gros fichier est plutôt un WAV abîmé
+  if (file.size > 200 * 1024 * 1024) return rejectDamaged(file);
+  return openDecoded(file).catch(() => rejectDamaged(file));
 }
 
 // ─── Découpage ────────────────────────────────────────────────────────────────

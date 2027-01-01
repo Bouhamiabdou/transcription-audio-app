@@ -1,9 +1,14 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { openAudio, planParts, type AudioSource } from "@/lib/audioSource";
+import {
+  DamagedWavError, openAudio, planParts, repairWav, type AudioSource, type RawFormat,
+} from "@/lib/audioSource";
 
 type Part = { name: string; start: number; end: number; blob: Blob; url: string };
+
+/** Réparation en cours : réglages essayés et extrait à écouter. */
+type Repair = { format: RawFormat; isSure: boolean; source: AudioSource; previewUrl: string };
 
 type DirectoryHandle = {
   getFileHandle: (
@@ -16,6 +21,7 @@ type WindowWithPicker = Window & {
 };
 
 const DURATIONS = [1, 3, 5, 10, 15, 30];
+const PREVIEW_SEC = 20;
 
 const formatDuration = (seconds: number) => {
   const total = Math.round(seconds);
@@ -27,16 +33,18 @@ const formatDuration = (seconds: number) => {
 
 const formatSize = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
 
-const download = (part: Part) => {
+const download = ({ url, name }: { url: string; name: string }) => {
   const link = document.createElement("a");
-  link.href = part.url;
-  link.download = part.name;
+  link.href = url;
+  link.download = name;
   link.click();
 };
 
 export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) => void }) {
   const [file, setFile] = useState<File | null>(null);
   const [source, setSource] = useState<AudioSource | null>(null);
+  const [repair, setRepair] = useState<Repair | null>(null);
+  const [repaired, setRepaired] = useState<{ file: File; url: string } | null>(null);
   const [minutes, setMinutes] = useState("10");
   const [atSilences, setAtSilences] = useState(true);
   const [prefix, setPrefix] = useState("");
@@ -49,6 +57,9 @@ export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) 
 
   // Libérer les liens des anciennes parties
   useEffect(() => () => parts.forEach((part) => URL.revokeObjectURL(part.url)), [parts]);
+
+  useEffect(() => () => { if (repair) URL.revokeObjectURL(repair.previewUrl); }, [repair]);
+  useEffect(() => () => { if (repaired) URL.revokeObjectURL(repaired.url); }, [repaired]);
 
   const partSec = Number(minutes.replace(",", ".")) * 60;
   const isValidLength = partSec >= 10;
@@ -74,8 +85,36 @@ export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) 
       setSource(null);
       setParts([]);
       setPrefix(chosen.name.replace(/\.[^.]+$/, ""));
-      setSource(await openAudio(chosen));
+      setRepair(null);
+      setRepaired(null);
+      try {
+        setSource(await openAudio(chosen));
+      } catch (err) {
+        if (!(err instanceof DamagedWavError)) throw err;
+        await tryFormat(chosen, err.guess, err.isSure);
+      }
     });
+
+  const tryFormat = async (damaged: File, format: RawFormat, isSure: boolean) => {
+    const attempt = await repairWav(damaged, format);
+    const start = Math.max(0, attempt.duration / 2 - PREVIEW_SEC / 2);
+    const end = Math.min(attempt.duration, start + PREVIEW_SEC);
+    setRepair({ format, isSure, source: attempt, previewUrl: URL.createObjectURL(attempt.slice({ start, end })) });
+  };
+
+  const changeFormat = (change: Partial<RawFormat>) =>
+    run("Préparation de l'extrait…", async () => {
+      if (file && repair) await tryFormat(file, { ...repair.format, ...change }, repair.isSure);
+    });
+
+  const acceptRepair = () => {
+    if (!file || !repair) return;
+    const whole = repair.source.slice({ start: 0, end: repair.source.duration });
+    const name = `${file.name.replace(/\.[^.]+$/, "")}_repare.wav`;
+    setRepaired({ file: new File([whole], name, { type: "audio/wav" }), url: URL.createObjectURL(whole) });
+    setSource(repair.source);
+    setRepair(null);
+  };
 
   const split = () =>
     run(atSilences ? "Recherche des silences…" : "Découpage…", async () => {
@@ -116,6 +155,8 @@ export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) 
       setMessage(`${parts.length} fichier(s) enregistré(s) dans le dossier choisi.`);
     });
 
+  const select =
+    "mt-1 block w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1.5 text-white focus:outline-none focus:ring-2 focus:ring-blue-500";
   const button = "text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors";
 
   return (
@@ -166,6 +207,84 @@ export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) 
           </>
         )}
       </div>
+
+      {repair && (
+        <div className="card px-4 py-4 space-y-4">
+          <div className="space-y-1">
+            <h3 className="text-sm font-medium text-amber-300">🔧 Fichier abîmé, peut-être réparable</h3>
+            <p className="text-xs text-slate-400">
+              Le début du fichier est illisible, mais la suite contient des données.{" "}
+              {repair.isSure
+                ? "L'application a reconnu le format du son."
+                : "Le format du son n'a pas été reconnu : le résultat est incertain."}{" "}
+              Écoutez l&apos;extrait, pris au milieu de l&apos;enregistrement, avant de continuer.
+            </p>
+          </div>
+          <audio key={repair.previewUrl} controls src={repair.previewUrl} className="w-full h-10" />
+          <div className="grid grid-cols-3 gap-2 text-xs text-slate-400">
+            <label>
+              Fréquence
+              <select
+                value={repair.format.rate}
+                disabled={!!busy}
+                onChange={(e) => changeFormat({ rate: Number(e.target.value) })}
+                className={select}
+              >
+                {[32000, 44100, 48000, 96000].map((rate) => (
+                  <option key={rate} value={rate}>{rate / 1000} kHz</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Canaux
+              <select
+                value={repair.format.channels}
+                disabled={!!busy}
+                onChange={(e) => changeFormat({ channels: Number(e.target.value) as 1 | 2 })}
+                className={select}
+              >
+                <option value={1}>Mono</option>
+                <option value={2}>Stéréo</option>
+              </select>
+            </label>
+            <label>
+              Précision
+              <select
+                value={repair.format.bits}
+                disabled={!!busy}
+                onChange={(e) => changeFormat({ bits: Number(e.target.value) as 16 | 24 })}
+                className={select}
+              >
+                <option value={16}>16 bits</option>
+                <option value={24}>24 bits</option>
+              </select>
+            </label>
+          </div>
+          <ul className="text-xs text-slate-500 list-disc pl-4 space-y-0.5">
+            <li>Voix trop lente ou trop rapide : changez la fréquence, ou les canaux.</li>
+            <li>Seulement du bruit fort : changez la précision.</li>
+          </ul>
+          <button
+            onClick={acceptRepair}
+            disabled={!!busy}
+            className="w-full py-3 rounded-xl font-medium text-sm transition-all bg-blue-600 hover:bg-blue-700 text-white disabled:bg-slate-700 disabled:text-slate-500"
+          >
+            🔧 L&apos;extrait est bon : réparer ({formatDuration(repair.source.duration)})
+          </button>
+        </div>
+      )}
+
+      {repaired && (
+        <div className="card px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm text-green-400">✅ Fichier réparé. L&apos;original n&apos;a pas été modifié.</p>
+          <div className="flex gap-2">
+            <button onClick={() => download({ url: repaired.url, name: repaired.file.name })} className={button}>
+              ⬇️ Télécharger
+            </button>
+            <button onClick={() => onTranscribe(repaired.file)} className={button}>📝 Transcrire en entier</button>
+          </div>
+        </div>
+      )}
 
       {source && (
         <div className="card px-4 py-4 space-y-4">
