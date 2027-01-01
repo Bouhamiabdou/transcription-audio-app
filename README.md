@@ -23,17 +23,20 @@ en `sessionStorage` : elle disparaît à la fermeture de l'onglet, n'est jamais
 committée et n'est envoyée qu'à Groq. Chaque utilisateur crée la sienne sur
 <https://console.groq.com/keys>.
 
-## Découpage des fichiers volumineux
+## Découpage et limites de Groq
 
-Groq plafonne à ~25 Mo par requête. L'application traite donc l'audio dans le
-navigateur avant l'envoi :
+Un fichier de moins de 24 Mo et de 10 minutes au plus part tel quel. Au-delà, comme
+Groq plafonne à ~25 Mo par requête, l'application traite l'audio dans le navigateur :
 
 1. elle décode le fichier ;
 2. elle le convertit en mono 16 kHz ;
 3. elle le découpe en tranches WAV de **10 minutes** (~19 Mo chacune) ;
 4. elle transcrit les tranches une par une, puis recolle le texte.
 
-C'est ce qui permet de traiter un enregistrement long sans le préparer à la main.
+Le texte s'affiche partie par partie. Groq limite aussi la durée d'audio traitée par
+heure (30 minutes avec l'offre gratuite, constaté en janvier 2027). Quand la limite est
+atteinte, l'application attend le délai indiqué par Groq puis reprend toute seule. Après
+une erreur ou un arrêt, elle reprend à la partie manquante, tant que l'onglet reste ouvert.
 
 ## Lancer en local
 
@@ -53,7 +56,9 @@ npm run lint                 # ESLint
 
 ```
 app/page.tsx                    point d'entrée (5 lignes, monte le composant)
-components/TranscriptionApp.tsx  toute l'application (~800 lignes)
+components/TranscriptionApp.tsx  toute l'application (~1000 lignes)
+lib/groq.ts                     erreurs et délais d'attente de Groq
+lib/exportWord.ts               export .docx, sans dépendance
 public/manifest.json            configuration PWA
 ```
 

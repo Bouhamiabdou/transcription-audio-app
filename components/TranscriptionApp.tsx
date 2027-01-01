@@ -1,6 +1,8 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
+import { exportWord } from "@/lib/exportWord";
+import { GROQ_URL, GroqError, MAX_AUTO_WAIT_MS, formatWait, toGroqError } from "@/lib/groq";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -15,6 +17,8 @@ type Language = {
   code: string;
   label: string;
   flag: string;
+  groqLang?: string;   // langue envoyée à Whisper (absente = détection automatique)
+  groqPrompt?: string; // indication donnée à Whisper
 };
 
 type Tab = "mic" | "file";
@@ -22,17 +26,33 @@ type Tab = "mic" | "file";
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const LANGUAGES: Language[] = [
-  { code: "fr-FR", label: "Français", flag: "🇫🇷" },
-  { code: "en-US", label: "English", flag: "🇺🇸" },
-  { code: "ar-SA", label: "العربية", flag: "🇸🇦" },
-  { code: "ar-MA", label: "Darija (MA)", flag: "🇲🇦" },
-  { code: "es-ES", label: "Español", flag: "🇪🇸" },
-  { code: "de-DE", label: "Deutsch", flag: "🇩🇪" },
+  { code: "fr-FR", label: "Français", flag: "🇫🇷", groqLang: "fr" },
+  { code: "en-US", label: "English", flag: "🇺🇸", groqLang: "en" },
+  { code: "ar-SA", label: "العربية", flag: "🇸🇦", groqLang: "ar" },
+  {
+    // Détection automatique : la darija mêle arabe, français et amazigh
+    code: "ar-MA",
+    label: "Darija (MA)",
+    flag: "🇲🇦",
+    groqPrompt: "الدارجة المغربية، اللهجة المغربية، Darija marocaine, dialecte marocain",
+  },
+  { code: "es-ES", label: "Español", flag: "🇪🇸", groqLang: "es" },
+  { code: "de-DE", label: "Deutsch", flag: "🇩🇪", groqLang: "de" },
 ];
 
-const GROQ_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo", "distil-whisper-large-v3-en"];
-const CHUNK_SIZE_MB = 20; // Groq limit ~25MB per request, we use 20MB to be safe
-const CHUNK_SIZE_BYTES = CHUNK_SIZE_MB * 1024 * 1024;
+const GROQ_MODELS = { precise: "whisper-large-v3", fast: "whisper-large-v3-turbo" } as const;
+type Quality = keyof typeof GROQ_MODELS;
+
+const PART_SEC = 600; // 10 minutes → ~19 Mo de WAV par partie (Groq accepte ~25 Mo)
+const DIRECT_MAX_BYTES = 24 * 1024 * 1024; // en dessous, envoi sans conversion
+const DIRECT_FORMATS = ["flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm"];
+
+/** Transcription en cours, conservée après une erreur pour pouvoir la reprendre. */
+type Job = {
+  total: number;
+  texts: string[]; // parties déjà transcrites, dans l'ordre
+  getPart: (index: number) => { blob: Blob; name: string };
+};
 
 // ─── Speech Recognition interfaces ───────────────────────────────────────────
 
@@ -113,7 +133,7 @@ function exportPDF(text: string, filename: string) {
 <body>
 <h1>Transcription Audio</h1>
 <div class="meta">Généré le ${new Date().toLocaleString("fr-FR")} | Application Transcription Audio</div>
-<p>${escapeHtml(text).replace(/\n/g, "</p><p>")}</p>
+<p dir="auto">${escapeHtml(text).replace(/\n/g, '</p><p dir="auto">')}</p>
 </body>
 </html>`;
   const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -158,12 +178,26 @@ export default function TranscriptionApp() {
   const [fileProgressText, setFileProgressText] = useState("");
   const [fileTranscript, setFileTranscript] = useState("");
   const [fileError, setFileError] = useState<string | null>(null);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [quality, setQuality] = useState<Quality>("precise");
+  const [parts, setParts] = useState({ done: 0, total: 0 });
+  const [isWaiting, setIsWaiting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const jobRef = useRef<Job | null>(null);
+  const stopRef = useRef(false);
 
   // ── Keep languageRef in sync
   useEffect(() => {
     languageRef.current = language;
   }, [language]);
+
+  // ── Libérer l'ancien fichier du lecteur audio
+  useEffect(() => {
+    return () => {
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+    };
+  }, [audioUrl]);
 
   // ── Check browser support
   useEffect(() => {
@@ -271,41 +305,79 @@ export default function TranscriptionApp() {
   };
 
   const handleFileSelected = (file: File) => {
+    if (isTranscribing) return;
+    jobRef.current = null;
     setSelectedFile(file);
+    setAudioUrl(URL.createObjectURL(file));
     setFileTranscript("");
     setFileError(null);
     setFileProgress(0);
     setFileProgressText("");
+    setParts({ done: 0, total: 0 });
   };
 
-  const transcribeChunk = async (
-    chunk: Blob,
-    index: number,
-    total: number,
-    filename: string
-  ): Promise<string> => {
+  const sendPart = async (blob: Blob, name: string): Promise<string> => {
+    const lang = languageRef.current;
     const form = new FormData();
-    // Determine extension from original filename
-    const ext = filename.split(".").pop() || "mp4";
-    form.append("file", chunk, `chunk_${index}.${ext}`);
-    form.append("model", GROQ_MODELS[0]);
-    form.append("language", languageRef.current.code.split("-")[0]);
+    form.append("file", blob, name);
+    form.append("model", GROQ_MODELS[quality]);
+    if (lang.groqLang) form.append("language", lang.groqLang);
+    if (lang.groqPrompt) form.append("prompt", lang.groqPrompt);
     form.append("response_format", "text");
 
-    setFileProgressText(`Transcription chunk ${index + 1}/${total}…`);
-
-    const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${groqApiKey.trim()}` },
-      body: form,
-    });
-
-    if (!res.ok) {
-      const err = await res.text();
-      throw new Error(`Groq API error (chunk ${index + 1}): ${err}`);
+    let res: Response;
+    try {
+      res = await fetch(GROQ_URL, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${groqApiKey.trim()}` },
+        body: form,
+      });
+    } catch {
+      throw new GroqError("Connexion à Groq impossible. Vérifiez votre accès à Internet.", 0);
     }
-
+    if (!res.ok) throw await toGroqError(res);
     return (await res.text()).trim();
+  };
+
+  /** Attend en affichant un compte à rebours. Renvoie false si l'utilisateur arrête. */
+  const waitFor = async (ms: number, label: string): Promise<boolean> => {
+    const end = Date.now() + ms;
+    setIsWaiting(true);
+    try {
+      while (Date.now() < end) {
+        if (stopRef.current) return false;
+        setFileProgressText(`${label} dans ${formatWait(end - Date.now())}`);
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      return !stopRef.current;
+    } finally {
+      setIsWaiting(false);
+    }
+  };
+
+  /** Envoie une partie et patiente si Groq le demande. Renvoie null si l'utilisateur arrête. */
+  const transcribePart = async (job: Job, index: number): Promise<string | null> => {
+    const { blob, name } = job.getPart(index);
+    const label = `Partie ${index + 1}/${job.total}`;
+    let failures = 0;
+    for (;;) {
+      if (stopRef.current) return null;
+      setFileProgressText(`${label} : transcription…`);
+      try {
+        return await sendPart(blob, name);
+      } catch (err) {
+        if (!(err instanceof GroqError)) throw err;
+        if (err.status === 429 && err.retryMs !== null && err.retryMs <= MAX_AUTO_WAIT_MS) {
+          // 2 s de marge, pour ne pas revenir juste avant la fin du délai
+          if (!(await waitFor(err.retryMs + 2000, `${label} : limite Groq atteinte, reprise`))) return null;
+        } else if ((err.status === 0 || err.status >= 500) && failures < 2) {
+          failures++;
+          if (!(await waitFor(failures * 5000, `${label} : ${err.message} Nouvel essai`))) return null;
+        } else {
+          throw err;
+        }
+      }
+    }
   };
 
   // ── Audio helpers ──────────────────────────────────────────────────────────
@@ -355,60 +427,100 @@ export default function TranscriptionApp() {
     return offCtx.startRendering();
   };
 
-  const startFileTranscription = async () => {
-    if (!selectedFile) return;
+  const readDuration = (file: File): Promise<number | null> =>
+    new Promise((resolve) => {
+      const probe = document.createElement("audio");
+      const url = URL.createObjectURL(file);
+      const finish = (value: number | null) => {
+        clearTimeout(timer);
+        URL.revokeObjectURL(url);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(null), 5000);
+      probe.preload = "metadata";
+      probe.onloadedmetadata = () => finish(Number.isFinite(probe.duration) ? probe.duration : null);
+      probe.onerror = () => finish(null);
+      probe.src = url;
+    });
+
+  const prepareJob = async (file: File): Promise<Job> => {
+    // Petit fichier court dans un format accepté par Groq : envoi direct
+    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+    const direct: Job = { total: 1, texts: [], getPart: () => ({ blob: file, name: `audio.${ext}` }) };
+    const canSendDirectly = file.size <= DIRECT_MAX_BYTES && DIRECT_FORMATS.includes(ext);
+    if (canSendDirectly) {
+      const duration = await readDuration(file);
+      if (duration === null || duration <= PART_SEC) return direct;
+    }
+
+    setFileProgressText("Décodage audio en cours…");
+    const audioCtx = new AudioContext();
+    let decoded: AudioBuffer;
+    try {
+      decoded = await audioCtx.decodeAudioData(await file.arrayBuffer());
+    } catch {
+      if (canSendDirectly) return direct;
+      throw new Error("Ce navigateur ne sait pas lire ce format. Essayez un fichier MP3, M4A ou WAV.");
+    } finally {
+      audioCtx.close();
+    }
+
+    setFileProgressText("Conversion en mono 16 kHz…");
+    const mono = await resampleToMono16k(decoded);
+    const samplesPerPart = PART_SEC * mono.sampleRate;
+    return {
+      total: Math.ceil(mono.length / samplesPerPart),
+      texts: [],
+      getPart: (index) => {
+        const start = index * samplesPerPart;
+        const length = Math.min(samplesPerPart, mono.length - start);
+        const part = new AudioBuffer({ length, numberOfChannels: 1, sampleRate: mono.sampleRate });
+        part.copyToChannel(mono.getChannelData(0).subarray(start, start + length), 0);
+        return { blob: audioBufferToWavBlob(part), name: `partie_${index + 1}.wav` };
+      },
+    };
+  };
+
+  const runFileTranscription = async (resume: boolean) => {
+    if (!selectedFile || isTranscribing) return;
     if (!groqApiKey.trim()) {
       setFileError("Entrez votre clé API Groq (gratuite sur console.groq.com).");
       return;
     }
 
+    stopRef.current = false;
     setIsTranscribing(true);
-    setFileTranscript("");
     setFileError(null);
-    setFileProgress(0);
 
     try {
       try { sessionStorage.setItem("groq_key", groqApiKey.trim()); } catch {}
 
-      // ── 1. Decode audio ──────────────────────────────────────────────────
-      setFileProgressText("Décodage audio en cours…");
-      const arrayBuffer = await selectedFile.arrayBuffer();
-      const audioCtx = new AudioContext();
-      let decoded: AudioBuffer;
-      try {
-        decoded = await audioCtx.decodeAudioData(arrayBuffer);
-      } finally {
-        audioCtx.close();
+      if (!resume || !jobRef.current) {
+        jobRef.current = null;
+        setFileTranscript("");
+        setFileProgress(0);
+        setParts({ done: 0, total: 0 });
+        setFileProgressText("Lecture du fichier…");
+        jobRef.current = await prepareJob(selectedFile);
       }
 
-      // ── 2. Resample to mono 16 kHz (keeps each chunk well under 25 MB) ──
-      setFileProgressText("Rééchantillonnage mono 16 kHz…");
-      const mono = await resampleToMono16k(decoded);
+      const job = jobRef.current;
+      setParts({ done: job.texts.length, total: job.total });
 
-      // ── 3. Split into 10-min WAV chunks & transcribe ──────────────────
-      const CHUNK_SEC = 600; // 10 minutes → ~19.2 MB WAV per chunk
-      const samplesPerChunk = CHUNK_SEC * mono.sampleRate;
-      const totalChunks = Math.ceil(mono.length / samplesPerChunk);
-      const texts: string[] = [];
-
-      setFileProgressText(`Préparation de ${totalChunks} chunk(s)…`);
-
-      for (let i = 0; i < totalChunks; i++) {
-        const startSample = i * samplesPerChunk;
-        const chunkLen = Math.min(samplesPerChunk, mono.length - startSample);
-
-        // Build sub-buffer by copying channel data slice
-        const tmpCtx = new OfflineAudioContext(1, chunkLen, mono.sampleRate);
-        const subBuf = tmpCtx.createBuffer(1, chunkLen, mono.sampleRate);
-        subBuf.getChannelData(0).set(mono.getChannelData(0).subarray(startSample, startSample + chunkLen));
-
-        const wavBlob = audioBufferToWavBlob(subBuf);
-        const text = await transcribeChunk(wavBlob, i, totalChunks, "audio.wav");
-        texts.push(text);
-        setFileProgress(Math.round(((i + 1) / totalChunks) * 100));
+      while (job.texts.length < job.total) {
+        const text = await transcribePart(job, job.texts.length);
+        if (text === null) {
+          setFileProgressText("");
+          return;
+        }
+        job.texts.push(text);
+        // Le texte obtenu s'affiche tout de suite et survit à une erreur
+        setFileTranscript(job.texts.join(" "));
+        setParts({ done: job.texts.length, total: job.total });
+        setFileProgress(Math.round((job.texts.length / job.total) * 100));
       }
 
-      setFileTranscript(texts.join(" "));
+      jobRef.current = null; // libère l'audio décodé
       setFileProgressText("Transcription terminée ✓");
     } catch (err: unknown) {
       setFileError(err instanceof Error ? err.message : "Erreur lors de la transcription.");
@@ -417,6 +529,15 @@ export default function TranscriptionApp() {
       setIsTranscribing(false);
     }
   };
+
+  const listenToPart = (index: number) => {
+    const player = audioRef.current;
+    if (!player) return;
+    player.currentTime = index * PART_SEC;
+    player.play().catch(() => {});
+  };
+
+  const canResume = !isTranscribing && parts.total > 0 && parts.done < parts.total;
 
   // ─────────────────────────── LANGUAGE CHANGE ────────────────────────────────
 
@@ -517,6 +638,12 @@ export default function TranscriptionApp() {
                     className="flex items-center gap-1 hover:text-white transition-colors"
                   >
                     📄 TXT
+                  </button>
+                  <button
+                    onClick={() => exportWord(micFullText, "transcription")}
+                    className="flex items-center gap-1 hover:text-white transition-colors"
+                  >
+                    📝 Word
                   </button>
                   <button
                     onClick={() => exportPDF(micFullText, "transcription")}
@@ -663,8 +790,10 @@ export default function TranscriptionApp() {
             onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={handleFileDrop}
-            onClick={() => fileInputRef.current?.click()}
-            className={`card p-8 text-center cursor-pointer transition-colors ${
+            onClick={() => !isTranscribing && fileInputRef.current?.click()}
+            className={`card p-8 text-center transition-colors ${
+              isTranscribing ? "opacity-60 cursor-not-allowed" : "cursor-pointer"
+            } ${
               isDragging ? "border-blue-500 bg-blue-950/30" : "hover:bg-slate-800/50"
             }`}
           >
@@ -676,6 +805,7 @@ export default function TranscriptionApp() {
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (file) handleFileSelected(file);
+                e.target.value = ""; // permet de choisir à nouveau le même fichier
               }}
             />
             <div className="text-4xl mb-3">{isDragging ? "📂" : "🎵"}</div>
@@ -684,9 +814,7 @@ export default function TranscriptionApp() {
                 <p className="text-white font-medium text-sm">{selectedFile.name}</p>
                 <p className="text-slate-400 text-xs">
                   {(selectedFile.size / (1024 * 1024)).toFixed(1)} Mo
-                  {selectedFile.size > CHUNK_SIZE_BYTES &&
-                    ` · traitement par chunks`}
-                  </p>
+                </p>
                 <p className="text-blue-400 text-xs">Cliquer pour changer de fichier</p>
               </div>
             ) : (
@@ -698,12 +826,50 @@ export default function TranscriptionApp() {
             )}
           </div>
 
+          {/* Lecteur audio */}
+          {audioUrl && (
+            <div className="card p-4 space-y-3">
+              <span className="text-sm font-medium text-slate-300">🎧 Écouter le fichier</span>
+              <audio ref={audioRef} controls preload="metadata" src={audioUrl} className="w-full" />
+            </div>
+          )}
+
+          {/* Qualité */}
+          <div className="card px-4 py-3 space-y-2">
+            <span className="text-sm text-slate-400">Qualité de transcription</span>
+            <div className="flex gap-2">
+              {([
+                ["fast", "⚡ Rapide", "whisper-turbo"],
+                ["precise", "🎯 Précis", "whisper-large-v3"],
+              ] as const).map(([value, title, model]) => (
+                <button
+                  key={value}
+                  onClick={() => setQuality(value)}
+                  disabled={isTranscribing}
+                  aria-pressed={quality === value}
+                  className={`flex-1 py-2 rounded-lg text-sm font-medium transition-all disabled:opacity-60 ${
+                    quality === value ? "bg-blue-600 text-white" : "bg-slate-700 text-slate-400 hover:bg-slate-600"
+                  }`}
+                >
+                  {title}
+                  <span className="block text-xs font-normal opacity-75">{model}</span>
+                </button>
+              ))}
+            </div>
+            <p className="text-xs text-slate-500">
+              {quality === "fast"
+                ? "Plus rapide, légèrement moins précis."
+                : "Meilleure précision, recommandée pour l'arabe et la darija."}
+            </p>
+          </div>
+
           {/* Language selection for file tab */}
           <div className="flex items-center justify-between card px-4 py-3">
             <span className="text-sm text-slate-400">Langue de transcription</span>
             <button
               onClick={() => setShowLangModal(true)}
-              className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-700 hover:bg-slate-600 text-sm transition-colors"
+              disabled={isTranscribing}
+              className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-700 hover:bg-slate-600 text-sm transition-colors disabled:opacity-60"
             >
               {language.flag} {language.label}
             </button>
@@ -711,7 +877,7 @@ export default function TranscriptionApp() {
 
           {/* Transcribe button */}
           <button
-            onClick={startFileTranscription}
+            onClick={() => runFileTranscription(canResume)}
             disabled={!selectedFile || isTranscribing}
             className={`w-full py-3 rounded-xl font-medium text-sm transition-all ${
               !selectedFile || isTranscribing
@@ -719,8 +885,20 @@ export default function TranscriptionApp() {
                 : "bg-blue-600 hover:bg-blue-700 text-white shadow-lg shadow-blue-900/30"
             }`}
           >
-            {isTranscribing ? "⏳ Transcription en cours…" : "▶️ Démarrer la transcription"}
+            {isTranscribing
+              ? isWaiting ? "⏸️ En attente de Groq…" : "⏳ Transcription en cours…"
+              : canResume
+                ? `▶️ Reprendre à la partie ${parts.done + 1}/${parts.total}`
+                : "▶️ Démarrer la transcription"}
           </button>
+          {canResume && (
+            <button
+              onClick={() => runFileTranscription(false)}
+              className="w-full text-xs text-slate-400 hover:text-white transition-colors"
+            >
+              Recommencer depuis le début
+            </button>
+          )}
 
           {/* Progress */}
           {isTranscribing && (
@@ -735,6 +913,24 @@ export default function TranscriptionApp() {
                   style={{ width: `${fileProgress}%` }}
                 />
               </div>
+              {parts.total > 0 && (
+                <div className="flex justify-between text-xs">
+                  <button onClick={() => listenToPart(parts.done)} className="text-blue-400 hover:underline">
+                    🎧 Écouter la partie en cours
+                  </button>
+                  <button
+                    onClick={() => { stopRef.current = true; }}
+                    className="text-slate-400 hover:text-white transition-colors"
+                  >
+                    Arrêter
+                  </button>
+                </div>
+              )}
+              {isWaiting && (
+                <p className="text-xs text-slate-500">
+                  Gardez cet onglet ouvert : la transcription reprendra toute seule.
+                </p>
+              )}
             </div>
           )}
 
@@ -748,9 +944,12 @@ export default function TranscriptionApp() {
           {/* File transcript result */}
           {fileTranscript && (
             <div className="card p-4 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-medium text-slate-300">
-                  ✅ Transcription — {fileTranscript.split(/\s+/).length} mots
+                  {parts.done < parts.total
+                    ? `📝 Partie ${parts.done}/${parts.total}`
+                    : "✅ Transcription"}{" "}
+                  — {fileTranscript.split(/\s+/).length} mots
                 </h3>
                 <div className="flex gap-2">
                   <button
@@ -758,6 +957,12 @@ export default function TranscriptionApp() {
                     className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
                   >
                     📄 TXT
+                  </button>
+                  <button
+                    onClick={() => exportWord(fileTranscript, selectedFile?.name ?? "transcription")}
+                    className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
+                  >
+                    📝 Word
                   </button>
                   <button
                     onClick={() => exportPDF(fileTranscript, selectedFile?.name ?? "transcription")}
@@ -773,7 +978,7 @@ export default function TranscriptionApp() {
                   </button>
                 </div>
               </div>
-              <p className="text-sm text-slate-200 leading-relaxed whitespace-pre-wrap">
+              <p dir="auto" className="text-sm text-slate-200 leading-relaxed whitespace-pre-wrap">
                 {fileTranscript}
               </p>
             </div>
