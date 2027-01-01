@@ -6,7 +6,8 @@ import {
   ENGINES, MAX_AUTO_WAIT_MS, PROVIDERS, ServiceError, formatWait, parseVocabulary, transcribe,
   type EngineId, type Provider, type SpokenLanguage,
 } from "@/lib/services";
-import { splitAtSilences } from "@/lib/splitAudio";
+import { openAudio, planParts, speechWav } from "@/lib/audioSource";
+import SplitTab from "@/components/SplitTab";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -23,7 +24,7 @@ type Language = SpokenLanguage & {
   flag: string;
 };
 
-type Tab = "mic" | "file";
+type Tab = "mic" | "file" | "split";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -54,7 +55,7 @@ type Segment = { start: number; end: number | null; text: string };
 /** Transcription en cours, conservée après une erreur pour pouvoir la reprendre. */
 type Job = {
   parts: { start: number; end: number | null }[];
-  getAudio: (index: number) => { blob: Blob; name: string };
+  getAudio: (index: number) => Promise<{ blob: Blob; name: string }>;
 };
 
 const formatPosition = (seconds: number) =>
@@ -365,7 +366,7 @@ export default function TranscriptionApp() {
 
   /** Envoie une partie et patiente si le service le demande. Renvoie null si l'utilisateur arrête. */
   const transcribePart = async (job: Job, index: number): Promise<string | null> => {
-    const { blob, name } = job.getAudio(index);
+    const { blob, name } = await job.getAudio(index);
     const label = `Partie ${index + 1}/${job.parts.length}`;
     let failures = 0;
     for (;;) {
@@ -390,53 +391,6 @@ export default function TranscriptionApp() {
     }
   };
 
-  // ── Audio helpers ──────────────────────────────────────────────────────────
-
-  const writeStr = (view: DataView, offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
-  };
-
-  const audioBufferToWavBlob = (buffer: AudioBuffer): Blob => {
-    const numSamples = buffer.length;
-    const sampleRate = buffer.sampleRate;
-    const bps = 16;
-    const dataBytes = numSamples * bps / 8;
-    const ab = new ArrayBuffer(44 + dataBytes);
-    const view = new DataView(ab);
-    writeStr(view, 0, "RIFF");
-    view.setUint32(4, 36 + dataBytes, true);
-    writeStr(view, 8, "WAVE");
-    writeStr(view, 12, "fmt ");
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);   // PCM
-    view.setUint16(22, 1, true);   // mono
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * bps / 8, true);
-    view.setUint16(32, bps / 8, true);
-    view.setUint16(34, bps, true);
-    writeStr(view, 36, "data");
-    view.setUint32(40, dataBytes, true);
-    const pcm = buffer.getChannelData(0);
-    let off = 44;
-    for (let i = 0; i < numSamples; i++) {
-      const s = Math.max(-1, Math.min(1, pcm[i]));
-      view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-      off += 2;
-    }
-    return new Blob([ab], { type: "audio/wav" });
-  };
-
-  const resampleToMono16k = async (buffer: AudioBuffer): Promise<AudioBuffer> => {
-    const targetRate = 16000;
-    const numSamples = Math.ceil(buffer.duration * targetRate);
-    const offCtx = new OfflineAudioContext(1, numSamples, targetRate);
-    const src = offCtx.createBufferSource();
-    src.buffer = buffer;
-    src.connect(offCtx.destination);
-    src.start(0);
-    return offCtx.startRendering();
-  };
-
   const readDuration = (file: File): Promise<number | null> =>
     new Promise((resolve) => {
       const probe = document.createElement("audio");
@@ -459,7 +413,7 @@ export default function TranscriptionApp() {
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
     const direct: Job = {
       parts: [{ start: 0, end: null }],
-      getAudio: () => ({ blob: file, name: `audio.${ext}` }),
+      getAudio: async () => ({ blob: file, name: `audio.${ext}` }),
     };
     const canSendDirectly =
       provider === "groq" && !isTrial && file.size <= DIRECT_MAX_BYTES && DIRECT_FORMATS.includes(ext);
@@ -468,31 +422,15 @@ export default function TranscriptionApp() {
       if (duration === null || duration <= partSec) return direct;
     }
 
-    setFileProgressText("Décodage audio en cours…");
-    const audioCtx = new AudioContext();
-    let decoded: AudioBuffer;
-    try {
-      decoded = await audioCtx.decodeAudioData(await file.arrayBuffer());
-    } catch {
-      if (canSendDirectly) return direct;
-      throw new Error("Ce navigateur ne sait pas lire ce format. Essayez un fichier MP3, M4A ou WAV.");
-    } finally {
-      audioCtx.close();
-    }
-
-    setFileProgressText("Conversion en mono 16 kHz…");
-    const mono = await resampleToMono16k(decoded);
-    const rate = mono.sampleRate;
-    const samples = mono.getChannelData(0).subarray(0, isTrial ? TRIAL_SEC * rate : undefined);
-    const ranges = splitAtSilences(samples, rate, partSec);
+    const source = await openAudio(file);
+    setFileProgressText("Recherche des silences…");
+    const ranges = await planParts(source, partSec, { until: isTrial ? TRIAL_SEC : source.duration });
     return {
-      parts: ranges.map(({ start, end }) => ({ start: start / rate, end: end / rate })),
-      getAudio: (index) => {
-        const { start, end } = ranges[index];
-        const part = new AudioBuffer({ length: end - start, numberOfChannels: 1, sampleRate: rate });
-        part.copyToChannel(samples.subarray(start, end), 0);
-        return { blob: audioBufferToWavBlob(part), name: `partie_${index + 1}.wav` };
-      },
+      parts: ranges,
+      getAudio: async (index) => ({
+        blob: speechWav(await source.samples(ranges[index])),
+        name: `partie_${index + 1}.wav`,
+      }),
     };
   };
 
@@ -646,6 +584,16 @@ export default function TranscriptionApp() {
             }`}
           >
             📁 Fichier Audio
+          </button>
+          <button
+            onClick={() => setActiveTab("split")}
+            className={`flex-1 py-3 text-sm font-medium transition-colors flex items-center justify-center gap-2 ${
+              activeTab === "split"
+                ? "text-blue-400 border-b-2 border-blue-500"
+                : "text-slate-500 hover:text-slate-300"
+            }`}
+          >
+            ✂️ Découper
           </button>
         </div>
       </div>
@@ -1067,6 +1015,17 @@ export default function TranscriptionApp() {
           )}
         </main>
       )}
+
+      {/* ══════════════════════ SPLIT TAB ═════════════════════════════════ */}
+      {/* Reste monté, pour garder les parties quand on change d'onglet */}
+      <main className={activeTab === "split" ? "flex-1 max-w-2xl mx-auto w-full px-4 py-6" : "hidden"}>
+        <SplitTab
+          onTranscribe={(file) => {
+            handleFileSelected(file);
+            setActiveTab("file");
+          }}
+        />
+      </main>
 
       {/* ══════════════════════ LANGUAGE MODAL ════════════════════════════ */}
       {showLangModal && (

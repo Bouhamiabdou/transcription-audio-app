@@ -39,14 +39,22 @@ de métier. La liste est gardée en `localStorage` et n'est envoyée qu'à Googl
 
 ## Découpage et limites d'usage
 
-L'audio est décodé dans le navigateur, converti en mono 16 kHz, puis découpé en parties de
-2 minutes pour Gemini et de 10 minutes pour Groq, en coupant aux moments les plus calmes.
+L'audio est découpé dans le navigateur en parties de 2 minutes pour Gemini et de 10 minutes
+pour Groq, aux moments les plus calmes, puis converti en mono 16 kHz partie par partie.
+WAV et MP3 sont lus par morceaux, quelle que soit leur taille ; les autres formats doivent
+être décodés en entier, ce qui limite leur durée selon la mémoire disponible.
 Avec Groq, un fichier de moins de 24 Mo et de 10 minutes au plus part tel quel.
 
 Le texte s'affiche partie par partie. Quand une limite d'usage est atteinte (30 minutes
 d'audio par heure avec l'offre gratuite de Groq, constaté en janvier 2027), l'application
 attend le délai indiqué puis reprend toute seule. Après une erreur ou un arrêt, elle
 reprend à la partie manquante, tant que l'onglet reste ouvert.
+
+## Onglet Découper
+
+Découpe un long enregistrement en fichiers à écouter, télécharger ou transcrire. WAV et MP3
+sont coupés sans réencodage ; les autres formats sont produits en WAV mono 16 kHz. Tout se
+passe dans le navigateur : aucun fichier n'est envoyé.
 
 ## Lancer en local
 
@@ -68,7 +76,8 @@ npm run lint                 # ESLint
 app/page.tsx                    point d'entrée (5 lignes, monte le composant)
 components/TranscriptionApp.tsx  toute l'application (~1000 lignes)
 lib/services.ts                 moteurs, requêtes et erreurs de Groq et Gemini
-lib/splitAudio.ts               découpage aux silences
+components/SplitTab.tsx         onglet Découper
+lib/audioSource.ts              lecture WAV/MP3 par morceaux et découpage aux silences
 lib/exportWord.ts               export .docx, sans dépendance
 public/manifest.json            configuration PWA
 ```
