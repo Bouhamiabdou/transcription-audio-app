@@ -241,7 +241,35 @@ async function openDecoded(file: Blob): Promise<AudioSource> {
   };
 }
 
+/** Vrai si tous les octets sont nuls. S'arrête au premier octet non nul. */
+async function isBlank(file: Blob): Promise<boolean> {
+  const CHUNK = 16 * 1024 * 1024;
+  for (let offset = 0; offset < file.size; offset += CHUNK) {
+    const buffer = await file.slice(offset, offset + CHUNK).arrayBuffer();
+    const words = new Uint32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
+    for (let i = 0; i < words.length; i++) if (words[i] !== 0) return false;
+    if (new Uint8Array(buffer, words.byteLength).some((byte) => byte !== 0)) return false;
+  }
+  return true;
+}
+
+/** Aucun format audio ne commence par des zéros : le fichier est vide, ou son début a été effacé. */
+async function rejectDamaged(file: Blob) {
+  if (file.size > 0 && !(await isBlank(file.slice(0, 64 * 1024)))) return;
+  if (await isBlank(file)) {
+    throw new Error(
+      "Ce fichier est vide : il ne contient aucun son. L'enregistrement ou la copie a échoué. " +
+        "Vérifiez l'original sur l'enregistreur, ou l'autre piste si l'appareil en crée deux (Tr1 et Tr2)."
+    );
+  }
+  throw new Error(
+    "Le début de ce fichier est effacé, mais la suite contient des données. " +
+      "Un outil de réparation audio peut parfois le récupérer. Gardez bien l'original."
+  );
+}
+
 export async function openAudio(file: Blob): Promise<AudioSource> {
+  await rejectDamaged(file);
   return (await openWav(file)) ?? (await openMp3(file)) ?? (await openDecoded(file));
 }
 
