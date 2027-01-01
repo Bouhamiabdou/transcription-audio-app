@@ -1,7 +1,20 @@
 import { ENGINES, type EngineId } from "@/lib/services";
 
-/** Passage transcrit, que l'utilisateur peut réécouter et corriger. Temps en secondes. */
-export type Segment = { start: number; end: number | null; text: string };
+/**
+ * Passage transcrit, que l'utilisateur peut réécouter et corriger. Temps en secondes.
+ * Sans identification des voix, il y a un passage par partie.
+ */
+export type Segment = {
+  start: number;
+  end: number | null;
+  text: string;
+  part?: number; // partie d'où vient le passage (absent = même numéro que le passage)
+  speaker?: number;
+};
+
+/** Nombre de parties déjà transcrites. */
+export const countDone = (segments: Segment[]) =>
+  segments.length === 0 ? 0 : (segments[segments.length - 1].part ?? segments.length - 1) + 1;
 export type PartRange = { start: number; end: number | null };
 
 /** Réglages d'une transcription, fixés à son lancement. */
@@ -12,10 +25,14 @@ export type Run = {
   languageCode: string;
   engine: EngineId;
   isTrial: boolean;
+  hasSpeakers?: boolean; // voix identifiées
   parts: PartRange[]; // parties prévues, pour reprendre exactement au même endroit
 };
 
-export type SavedTranscript = { run: Run; segments: Segment[]; isEdited: boolean; savedAt: number };
+/** Noms donnés aux voix par l'utilisateur. */
+export type SpeakerNames = Record<number, string>;
+
+export type SavedTranscript = { run: Run; segments: Segment[]; isEdited: boolean; savedAt: number; names?: SpeakerNames };
 
 const PREFIX = "transcript:";
 

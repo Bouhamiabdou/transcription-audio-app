@@ -1,7 +1,7 @@
 "use client";
 
 import { ENGINES } from "@/lib/services";
-import type { SavedTranscript } from "@/lib/savedTranscripts";
+import { countDone, type SavedTranscript } from "@/lib/savedTranscripts";
 
 export const formatSavedAt = (time: number) =>
   new Date(time).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -31,10 +31,11 @@ export default function SavedList({ items, openId, disabled, onOpen, onDelete }:
               <p className="text-sm text-slate-200 truncate">{item.run.fileName}</p>
               <p className="text-xs text-slate-500">
                 {formatSavedAt(item.savedAt)} · {ENGINES[item.run.engine].title} ·{" "}
-                {item.segments.length === item.run.parts.length
+                {countDone(item.segments) === item.run.parts.length
                   ? "complète"
-                  : `partie ${item.segments.length}/${item.run.parts.length}`}
+                  : `partie ${countDone(item.segments)}/${item.run.parts.length}`}
                 {item.run.isTrial && " · essai"}
+                {item.run.hasSpeakers && " · voix"}
                 {item.isEdited && " · corrigée"}
               </p>
             </div>

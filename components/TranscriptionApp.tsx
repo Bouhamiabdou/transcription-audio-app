@@ -3,14 +3,16 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { exportWord } from "@/lib/exportWord";
 import {
-  ENGINES, MAX_AUTO_WAIT_MS, PROVIDERS, ServiceError, formatWait, parseVocabulary, transcribe,
+  ENGINES, MAX_AUTO_WAIT_MS, PROVIDERS, ServiceError, formatWait, parseVocabulary, transcribe, transcribeWords,
   type EngineId, type Provider, type SpokenLanguage,
 } from "@/lib/services";
-import { openAudio, planParts, speechWav } from "@/lib/audioSource";
+import { openAudio, planParts, speechWav, type AudioSource } from "@/lib/audioSource";
+import { SPEAKER_PART_SEC, formatTranscript, joinSamples, pickSamples, toSegments } from "@/lib/speakers";
 import SplitTab from "@/components/SplitTab";
 import SavedList, { formatSavedAt } from "@/components/SavedList";
 import {
-  deleteSaved, listSaved, saveTranscript, type PartRange, type Run, type SavedTranscript, type Segment,
+  countDone, deleteSaved, listSaved, saveTranscript,
+  type PartRange, type Run, type SavedTranscript, type Segment, type SpeakerNames,
 } from "@/lib/savedTranscripts";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -57,6 +59,7 @@ const DIRECT_FORMATS = ["flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav
 /** Transcription en cours, conservée après une erreur pour pouvoir la reprendre. */
 type Job = {
   parts: PartRange[];
+  source: AudioSource | null; // null : fichier envoyé tel quel
   getAudio: (index: number) => Promise<{ blob: Blob; name: string }>;
 };
 
@@ -142,7 +145,10 @@ function exportPDF(text: string, filename: string) {
 <body>
 <h1>Transcription Audio</h1>
 <div class="meta">Généré le ${new Date().toLocaleString("fr-FR")} | Application Transcription Audio</div>
-<p dir="auto">${escapeHtml(text).replace(/\n/g, '</p><p dir="auto">')}</p>
+${text
+  .split("\n")
+  .map((line) => `<p dir="${/[\u0600-\u06FF]/.test(line) ? "rtl" : "ltr"}">${escapeHtml(line)}</p>`)
+  .join("\n")}
 </body>
 </html>`;
   const blob = new Blob([html], { type: "text/html;charset=utf-8" });
@@ -190,6 +196,8 @@ export default function TranscriptionApp() {
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [engine, setEngine] = useState<EngineId>("gemini-literal");
   const [isTrial, setIsTrial] = useState(false);
+  const [wantsSpeakers, setWantsSpeakers] = useState(false);
+  const [names, setNames] = useState<SpeakerNames>({});
   const [vocabulary, setVocabulary] = useState("");
   // Réglages et nombre de parties de la transcription affichée
   const [run, setRun] = useState<Run | null>(null);
@@ -204,11 +212,20 @@ export default function TranscriptionApp() {
   const pauseAtRef = useRef<number | null>(null);
 
   const provider = ENGINES[engine].provider;
-  const fileTranscript = segments.map((segment) => segment.text.trim()).filter(Boolean).join("\n");
+  const hasSpeakers = wantsSpeakers && engine === "gemini-literal";
+  const isArabic = (run?.languageCode ?? language.code).startsWith("ar");
+  const defaultName = (speaker: number) => `${isArabic ? "متكلم" : "Intervenant"} ${speaker + 1}`;
+  const nameOf = (speaker: number) => names[speaker]?.trim() || defaultName(speaker);
+  const speakerIds = [...new Set(segments.flatMap(({ speaker }) => (speaker === undefined ? [] : [speaker])))].sort(
+    (a, b) => a - b
+  );
+  const doneParts = countDone(segments);
+  const fileTranscript = formatTranscript(segments, nameOf);
   const documentName = run?.fileName ?? selectedFile?.name ?? "transcription";
-  const isComplete = run !== null && segments.length === run.parts.length;
+  const isComplete = run !== null && doneParts === run.parts.length;
   const canResume =
-    !isTranscribing && run !== null && !isComplete && run.engine === engine && run.isTrial === isTrial;
+    !isTranscribing && run !== null && !isComplete &&
+    run.engine === engine && run.isTrial === isTrial && !!run.hasSpeakers === hasSpeakers;
 
   // ── Keep languageRef in sync
   useEffect(() => {
@@ -265,7 +282,7 @@ export default function TranscriptionApp() {
     const save = () => {
       if (!isPending) return;
       isPending = false;
-      const ok = saveTranscript({ run, segments, isEdited, savedAt: Date.now() });
+      const ok = saveTranscript({ run, segments, isEdited, names, savedAt: Date.now() });
       setIsSaveFailing(!ok);
       setSaved(listSaved());
     };
@@ -276,7 +293,13 @@ export default function TranscriptionApp() {
       window.removeEventListener("pagehide", save);
       save(); // rien ne se perd si le texte change avant la fin du délai
     };
-  }, [run, segments, isEdited]);
+  }, [run, segments, isEdited, names]);
+
+  // ── Dernière version des passages, pour la boucle de transcription
+  const segmentsRef = useRef(segments);
+  useEffect(() => {
+    segmentsRef.current = segments;
+  }, [segments]);
 
   // ── Relire le vocabulaire, gardé d'une visite à l'autre
   useEffect(() => {
@@ -404,6 +427,7 @@ export default function TranscriptionApp() {
     setSelectedFile(file);
     setAudioUrl(URL.createObjectURL(file));
     setSegments([]);
+    setNames({});
     setIsEdited(false);
     setRun(null);
     setFileError(null);
@@ -419,6 +443,8 @@ export default function TranscriptionApp() {
     setRun(item.run);
     setSegments(item.segments);
     setIsEdited(item.isEdited);
+    setNames(item.names ?? {});
+    setWantsSpeakers(!!item.run.hasSpeakers);
     setEngine(item.run.engine);
     setIsTrial(item.run.isTrial);
     const spoken = LANGUAGES.find(({ code }) => code === item.run.languageCode);
@@ -461,18 +487,39 @@ export default function TranscriptionApp() {
     }
   };
 
-  /** Envoie une partie et patiente si le service le demande. Renvoie null si l'utilisateur arrête. */
-  const transcribePart = async (job: Job, index: number): Promise<string | null> => {
-    const { blob, name } = await job.getAudio(index);
+  /** Transcrit une partie. Renvoie null si l'utilisateur arrête. */
+  const transcribePart = async (job: Job, index: number): Promise<Segment[] | null> => {
+    const key = apiKeys[provider].trim();
+    const terms = parseVocabulary(vocabulary);
+    const range = job.parts[index];
+    if (!hasSpeakers || !job.source) {
+      const { blob, name } = await job.getAudio(index);
+      const text = await withRetries(job, index, () =>
+        transcribe(engine, key, blob, name, languageRef.current, terms)
+      );
+      return text === null ? null : [{ ...range, part: index, text }];
+    }
+
+    const { source } = job;
+    const known = segmentsRef.current;
+    const samples = pickSamples(known);
+    const clips = await Promise.all(samples.map((sample) => source.samples(sample.range)));
+    const whole = { start: range.start, end: range.end ?? source.duration };
+    const { audio, windows, lead } = joinSamples(clips, await source.samples(whole));
+    const blob = speechWav(audio);
+    const words = await withRetries(job, index, () => transcribeWords(key, blob, languageRef.current, terms));
+    return words && toSegments(words, { index, range: whole }, known, samples, windows, lead);
+  };
+
+  /** Lance une requête et patiente si le service le demande. Renvoie null si l'utilisateur arrête. */
+  const withRetries = async <T,>(job: Job, index: number, send: () => Promise<T>): Promise<T | null> => {
     const label = `Partie ${index + 1}/${job.parts.length}`;
     let failures = 0;
     for (;;) {
       if (stopRef.current) return null;
       setFileProgressText(`${label} : transcription…`);
       try {
-        return await transcribe(
-          engine, apiKeys[provider].trim(), blob, name, languageRef.current, parseVocabulary(vocabulary)
-        );
+        return await send();
       } catch (err) {
         if (!(err instanceof ServiceError)) throw err;
         if (err.status === 429 && err.retryMs !== null && err.retryMs <= MAX_AUTO_WAIT_MS) {
@@ -506,11 +553,12 @@ export default function TranscriptionApp() {
 
   /** `planned` : parties d'une transcription rouverte, à reprendre telles quelles. */
   const prepareJob = async (file: File, planned?: PartRange[]): Promise<Job> => {
-    const { partSec } = ENGINES[engine];
+    const partSec = hasSpeakers ? SPEAKER_PART_SEC : ENGINES[engine].partSec;
     // Petit fichier court dans un format accepté par Groq : envoi direct
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
     const direct: Job = {
       parts: [{ start: 0, end: null }],
+      source: null,
       getAudio: async () => ({ blob: file, name: `audio.${ext}` }),
     };
     const canSendDirectly =
@@ -528,6 +576,7 @@ export default function TranscriptionApp() {
       (await planParts(source, partSec, { until: isTrial ? TRIAL_SEC : source.duration }));
     return {
       parts: ranges,
+      source,
       getAudio: async (index) => ({
         blob: speechWav(await source.samples(ranges[index])),
         name: `partie_${index + 1}.wav`,
@@ -551,14 +600,16 @@ export default function TranscriptionApp() {
     try {
       try { sessionStorage.setItem(PROVIDERS[provider].storageKey, key); } catch {}
 
-      let done = segments.length;
+      let done = doneParts;
       if (resume && run && !jobRef.current) {
         setFileProgressText("Lecture du fichier…");
         jobRef.current = await prepareJob(selectedFile, run.parts);
       } else if (!resume || !jobRef.current) {
         done = 0;
         jobRef.current = null;
+        segmentsRef.current = [];
         setSegments([]);
+        setNames({});
         setIsEdited(false);
         setRun(null);
         setFileProgressText("Lecture du fichier…");
@@ -570,19 +621,21 @@ export default function TranscriptionApp() {
           languageCode: languageRef.current.code,
           engine,
           isTrial,
+          hasSpeakers,
           parts: jobRef.current.parts,
         });
       }
 
       const job = jobRef.current;
       for (let index = done; index < job.parts.length; index++) {
-        const text = await transcribePart(job, index);
-        if (text === null) {
+        const found = await transcribePart(job, index);
+        if (found === null) {
           setFileProgressText("");
           return;
         }
         // Le texte obtenu s'affiche tout de suite et survit à une erreur
-        setSegments((previous) => [...previous, { ...job.parts[index], text }]);
+        segmentsRef.current = [...segmentsRef.current, ...found];
+        setSegments((previous) => [...previous, ...found]);
       }
 
       jobRef.current = null; // libère l'audio décodé
@@ -611,12 +664,12 @@ export default function TranscriptionApp() {
     player.pause();
   };
 
-  const editSegment = (index: number, text: string) => {
+  const editSegment = (index: number, change: Partial<Segment>) => {
     setIsEdited(true);
-    setSegments((previous) => previous.map((segment, i) => (i === index ? { ...segment, text } : segment)));
+    setSegments((previous) => previous.map((segment, i) => (i === index ? { ...segment, ...change } : segment)));
   };
 
-  const fileProgress = run ? Math.round((segments.length / run.parts.length) * 100) : 0;
+  const fileProgress = run ? Math.round((doneParts / run.parts.length) * 100) : 0;
 
   // ─────────────────────────── LANGUAGE CHANGE ────────────────────────────────
 
@@ -995,6 +1048,17 @@ export default function TranscriptionApp() {
               />
               Essai : seulement les 2 premières minutes
             </label>
+            {engine === "gemini-literal" && (
+              <label className="flex items-center gap-2 text-sm text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={wantsSpeakers}
+                  disabled={isTranscribing}
+                  onChange={(e) => setWantsSpeakers(e.target.checked)}
+                />
+                Identifier les voix, pour une réunion (8 au maximum)
+              </label>
+            )}
           </div>
 
           {/* Vocabulaire */}
@@ -1048,7 +1112,7 @@ export default function TranscriptionApp() {
             {isTranscribing
               ? isWaiting ? "⏸️ En attente…" : "⏳ Transcription en cours…"
               : canResume
-                ? `▶️ Reprendre à la partie ${segments.length + 1}/${run?.parts.length}`
+                ? `▶️ Reprendre à la partie ${doneParts + 1}/${run?.parts.length}`
                 : "▶️ Démarrer la transcription"}
           </button>
           {canResume && (
@@ -1076,7 +1140,7 @@ export default function TranscriptionApp() {
               {run && (
                 <div className="flex justify-between text-xs">
                   <button onClick={() => {
-                      const part = jobRef.current?.parts[segments.length];
+                      const part = jobRef.current?.parts[doneParts];
                       if (part) listenTo(part.start, part.end);
                     }} className="text-blue-400 hover:underline">
                     🎧 Écouter la partie en cours
@@ -1109,7 +1173,7 @@ export default function TranscriptionApp() {
             <div className="card p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-medium text-slate-300">
-                  {isComplete ? "✅ Transcription" : `📝 Partie ${segments.length}/${run?.parts.length}`}{" "}
+                  {isComplete ? "✅ Transcription" : `📝 Partie ${doneParts}/${run?.parts.length}`}{" "}
                   — {fileTranscript.split(/\s+/).filter(Boolean).length} mots
                 </h3>
                 <div className="flex gap-2">
@@ -1149,8 +1213,53 @@ export default function TranscriptionApp() {
                   <span className="text-green-500">Enregistré automatiquement dans ce navigateur.</span>
                 )}
               </p>
+              {speakerIds.length > 0 && (
+                <div className="bg-slate-800/40 border border-slate-700 rounded-lg p-3 space-y-2">
+                  <p className="text-sm text-slate-300">👥 Voix reconnues</p>
+                  {speakerIds.map((speaker) => {
+                    const sample = pickSamples(segments).find((found) => found.speaker === speaker)?.range;
+                    return (
+                      <div key={speaker} className="flex items-center gap-2">
+                        <button
+                          onClick={() => sample && listenTo(sample.start, sample.end)}
+                          disabled={!sample || !audioUrl}
+                          aria-label={`Écouter ${nameOf(speaker)}`}
+                          className="text-sm disabled:opacity-40"
+                        >
+                          🎧
+                        </button>
+                        <input
+                          type="text"
+                          dir="auto"
+                          aria-label={`Nom de la voix ${speaker + 1}`}
+                          value={names[speaker] ?? ""}
+                          placeholder={defaultName(speaker)}
+                          onChange={(e) => setNames({ ...names, [speaker]: e.target.value })}
+                          className="flex-1 min-w-0 bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      </div>
+                    );
+                  })}
+                  <p className="text-xs text-slate-500">
+                    Si une même personne apparaît deux fois, donnez-lui le même nom. L&apos;attribution peut se tromper :
+                    vérifiez-la avant de citer quelqu&apos;un.
+                  </p>
+                </div>
+              )}
               {segments.map((segment, index) => (
                 <div key={index} className="space-y-1">
+                  {segment.speaker !== undefined && (
+                    <select
+                      aria-label={`Voix du passage ${index + 1}`}
+                      value={segment.speaker}
+                      onChange={(e) => editSegment(index, { speaker: Number(e.target.value) })}
+                      className="mr-2 max-w-[50%] bg-slate-800 border border-slate-700 rounded-md px-1.5 py-0.5 text-xs text-slate-200"
+                    >
+                      {speakerIds.map((speaker) => (
+                        <option key={speaker} value={speaker}>{nameOf(speaker)}</option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     onClick={() => listenTo(segment.start, segment.end)}
                     className="text-xs text-blue-400 hover:underline"
@@ -1163,7 +1272,7 @@ export default function TranscriptionApp() {
                     aria-label={`Texte du passage ${index + 1}`}
                     value={segment.text}
                     placeholder="(aucune parole)"
-                    onChange={(e) => editSegment(index, e.target.value)}
+                    onChange={(e) => editSegment(index, { text: e.target.value })}
                     rows={Math.min(14, Math.max(2, Math.ceil(segment.text.length / 60)))}
                     className="w-full bg-slate-800/60 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-200 leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
