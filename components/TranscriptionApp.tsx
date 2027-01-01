@@ -8,6 +8,10 @@ import {
 } from "@/lib/services";
 import { openAudio, planParts, speechWav } from "@/lib/audioSource";
 import SplitTab from "@/components/SplitTab";
+import SavedList, { formatSavedAt } from "@/components/SavedList";
+import {
+  deleteSaved, listSaved, saveTranscript, type PartRange, type Run, type SavedTranscript, type Segment,
+} from "@/lib/savedTranscripts";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -46,15 +50,13 @@ const LANGUAGES: Language[] = [
 
 const TRIAL_SEC = 120;
 const VOCABULARY_KEY = "vocabulary";
+const MIC_KEY = "mic_entries";
 const DIRECT_MAX_BYTES = 24 * 1024 * 1024; // pour Groq : en dessous, envoi sans conversion
 const DIRECT_FORMATS = ["flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm"];
 
-/** Passage transcrit, que l'utilisateur peut réécouter et corriger. Temps en secondes. */
-type Segment = { start: number; end: number | null; text: string };
-
 /** Transcription en cours, conservée après une erreur pour pouvoir la reprendre. */
 type Job = {
-  parts: { start: number; end: number | null }[];
+  parts: PartRange[];
   getAudio: (index: number) => Promise<{ blob: Blob; name: string }>;
 };
 
@@ -190,7 +192,10 @@ export default function TranscriptionApp() {
   const [isTrial, setIsTrial] = useState(false);
   const [vocabulary, setVocabulary] = useState("");
   // Réglages et nombre de parties de la transcription affichée
-  const [run, setRun] = useState<{ total: number; engine: EngineId; isTrial: boolean } | null>(null);
+  const [run, setRun] = useState<Run | null>(null);
+  const [saved, setSaved] = useState<SavedTranscript[]>([]);
+  const [isSaveFailing, setIsSaveFailing] = useState(false);
+  const [reminder, setReminder] = useState<SavedTranscript | null>(null);
   const [isWaiting, setIsWaiting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -200,7 +205,8 @@ export default function TranscriptionApp() {
 
   const provider = ENGINES[engine].provider;
   const fileTranscript = segments.map((segment) => segment.text.trim()).filter(Boolean).join("\n");
-  const isComplete = run !== null && segments.length === run.total;
+  const documentName = run?.fileName ?? selectedFile?.name ?? "transcription";
+  const isComplete = run !== null && segments.length === run.parts.length;
   const canResume =
     !isTranscribing && run !== null && !isComplete && run.engine === engine && run.isTrial === isTrial;
 
@@ -238,6 +244,39 @@ export default function TranscriptionApp() {
       });
     } catch {}
   }, []);
+
+  // ── Retrouver les transcriptions et la dictée de la dernière visite
+  useEffect(() => {
+    const found = listSaved();
+    setSaved(found);
+    setReminder(found[0] ?? null);
+    try {
+      const dictated: TranscriptEntry[] = JSON.parse(localStorage.getItem(MIC_KEY) ?? "[]");
+      if (dictated.length === 0) return;
+      idCounterRef.current = Math.max(...dictated.map((entry) => entry.id)) + 1;
+      setEntries(dictated.map((entry) => ({ ...entry, timestamp: new Date(entry.timestamp) })));
+    } catch {}
+  }, []);
+
+  // ── Enregistrer la transcription à chaque changement
+  useEffect(() => {
+    if (!run || segments.length === 0) return;
+    let isPending = true;
+    const save = () => {
+      if (!isPending) return;
+      isPending = false;
+      const ok = saveTranscript({ run, segments, isEdited, savedAt: Date.now() });
+      setIsSaveFailing(!ok);
+      setSaved(listSaved());
+    };
+    const timer = setTimeout(save, 400);
+    window.addEventListener("pagehide", save);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("pagehide", save);
+      save(); // rien ne se perd si le texte change avant la fin du délai
+    };
+  }, [run, segments, isEdited]);
 
   // ── Relire le vocabulaire, gardé d'une visite à l'autre
   useEffect(() => {
@@ -321,6 +360,19 @@ export default function TranscriptionApp() {
     setMicError(null);
   };
 
+  // Après le premier affichage seulement : sinon la dictée enregistrée serait écrasée par une liste vide
+  const isMicLoadedRef = useRef(false);
+  useEffect(() => {
+    if (!isMicLoadedRef.current) {
+      isMicLoadedRef.current = true;
+      return;
+    }
+    try {
+      if (entries.length > 0) localStorage.setItem(MIC_KEY, JSON.stringify(entries));
+      else localStorage.removeItem(MIC_KEY);
+    } catch {}
+  }, [entries]);
+
   const micFullText = entries.map((e) => e.text).join(" ");
   const wordCount = entries.reduce((acc, e) => acc + e.text.split(/\s+/).length, 0);
 
@@ -334,10 +386,20 @@ export default function TranscriptionApp() {
   };
 
   const confirmDiscard = () =>
-    !isEdited || window.confirm("Vos corrections seront perdues. Continuer ?");
+    !isEdited ||
+    !isSaveFailing ||
+    window.confirm("Vos corrections n'ont pas pu être enregistrées et seront perdues. Continuer ?");
 
   const handleFileSelected = (file: File) => {
-    if (isTranscribing || !confirmDiscard()) return;
+    if (isTranscribing) return;
+    // Même fichier que la transcription rouverte : on lui rend son audio, sans toucher au texte
+    if (run && !selectedFile && run.fileName === file.name && run.fileSize === file.size) {
+      setSelectedFile(file);
+      setAudioUrl(URL.createObjectURL(file));
+      setFileError(null);
+      return;
+    }
+    if (!confirmDiscard()) return;
     jobRef.current = null;
     setSelectedFile(file);
     setAudioUrl(URL.createObjectURL(file));
@@ -346,6 +408,41 @@ export default function TranscriptionApp() {
     setRun(null);
     setFileError(null);
     setFileProgressText("");
+  };
+
+  const openSaved = (item: SavedTranscript) => {
+    if (isTranscribing || !confirmDiscard()) return;
+    jobRef.current = null;
+    stopRef.current = false;
+    setSelectedFile(null);
+    setAudioUrl(null);
+    setRun(item.run);
+    setSegments(item.segments);
+    setIsEdited(item.isEdited);
+    setEngine(item.run.engine);
+    setIsTrial(item.run.isTrial);
+    const spoken = LANGUAGES.find(({ code }) => code === item.run.languageCode);
+    if (spoken) changeLang(spoken);
+    setFileError(null);
+    setFileProgressText("");
+    setReminder(null);
+    setActiveTab("file");
+  };
+
+  const removeSaved = (item: SavedTranscript) => {
+    if (!window.confirm(`Supprimer la transcription de « ${item.run.fileName} » ? Cette action est définitive.`)) return;
+    if (run?.id === item.run.id) {
+      setRun(null);
+      setSegments([]);
+      setIsEdited(false);
+      jobRef.current = null;
+    }
+    // Après la dernière écriture automatique, qui sinon la recréerait
+    setTimeout(() => {
+      deleteSaved(item.run.id);
+      setSaved(listSaved());
+    }, 0);
+    if (reminder?.run.id === item.run.id) setReminder(null);
   };
 
   /** Attend en affichant un compte à rebours. Renvoie false si l'utilisateur arrête. */
@@ -407,7 +504,8 @@ export default function TranscriptionApp() {
       probe.src = url;
     });
 
-  const prepareJob = async (file: File): Promise<Job> => {
+  /** `planned` : parties d'une transcription rouverte, à reprendre telles quelles. */
+  const prepareJob = async (file: File, planned?: PartRange[]): Promise<Job> => {
     const { partSec } = ENGINES[engine];
     // Petit fichier court dans un format accepté par Groq : envoi direct
     const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
@@ -417,14 +515,17 @@ export default function TranscriptionApp() {
     };
     const canSendDirectly =
       provider === "groq" && !isTrial && file.size <= DIRECT_MAX_BYTES && DIRECT_FORMATS.includes(ext);
-    if (canSendDirectly) {
+    if (planned?.length === 1 && planned[0].end === null) return direct;
+    if (canSendDirectly && !planned) {
       const duration = await readDuration(file);
       if (duration === null || duration <= partSec) return direct;
     }
 
     const source = await openAudio(file);
     setFileProgressText("Recherche des silences…");
-    const ranges = await planParts(source, partSec, { until: isTrial ? TRIAL_SEC : source.duration });
+    const ranges =
+      planned?.map(({ start, end }) => ({ start, end: end ?? source.duration })) ??
+      (await planParts(source, partSec, { until: isTrial ? TRIAL_SEC : source.duration }));
     return {
       parts: ranges,
       getAudio: async (index) => ({
@@ -451,7 +552,10 @@ export default function TranscriptionApp() {
       try { sessionStorage.setItem(PROVIDERS[provider].storageKey, key); } catch {}
 
       let done = segments.length;
-      if (!resume || !jobRef.current) {
+      if (resume && run && !jobRef.current) {
+        setFileProgressText("Lecture du fichier…");
+        jobRef.current = await prepareJob(selectedFile, run.parts);
+      } else if (!resume || !jobRef.current) {
         done = 0;
         jobRef.current = null;
         setSegments([]);
@@ -459,7 +563,15 @@ export default function TranscriptionApp() {
         setRun(null);
         setFileProgressText("Lecture du fichier…");
         jobRef.current = await prepareJob(selectedFile);
-        setRun({ total: jobRef.current.parts.length, engine, isTrial });
+        setRun({
+          id: `${Date.now()}`,
+          fileName: selectedFile.name,
+          fileSize: selectedFile.size,
+          languageCode: languageRef.current.code,
+          engine,
+          isTrial,
+          parts: jobRef.current.parts,
+        });
       }
 
       const job = jobRef.current;
@@ -504,7 +616,7 @@ export default function TranscriptionApp() {
     setSegments((previous) => previous.map((segment, i) => (i === index ? { ...segment, text } : segment)));
   };
 
-  const fileProgress = run ? Math.round((segments.length / run.total) * 100) : 0;
+  const fileProgress = run ? Math.round((segments.length / run.parts.length) * 100) : 0;
 
   // ─────────────────────────── LANGUAGE CHANGE ────────────────────────────────
 
@@ -597,6 +709,29 @@ export default function TranscriptionApp() {
           </button>
         </div>
       </div>
+
+      {/* ── Dernière transcription ──────────────────────────────────────── */}
+      {reminder && !run && (
+        <div className="bg-blue-950/50 border-b border-blue-900">
+          <div className="max-w-2xl mx-auto px-4 py-2 flex items-center justify-between gap-3 text-sm">
+            <p className="text-blue-200 min-w-0 truncate">
+              🕘 « {reminder.run.fileName} », enregistrée le {formatSavedAt(reminder.savedAt)}
+            </p>
+            <div className="flex gap-2 shrink-0">
+              <button
+                onClick={() => openSaved(reminder)}
+                disabled={isTranscribing}
+                className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs"
+              >
+                Ouvrir
+              </button>
+              <button onClick={() => setReminder(null)} aria-label="Masquer" className="text-blue-300 hover:text-white">
+                ×
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ══════════════════════ MIC TAB ═══════════════════════════════════ */}
       {activeTab === "mic" && (
@@ -808,6 +943,22 @@ export default function TranscriptionApp() {
             )}
           </div>
 
+          {/* Transcription rouverte, sans son */}
+          {run && !selectedFile && (
+            <div className="bg-amber-950/40 border border-amber-800 text-amber-200 text-sm px-4 py-3 rounded-xl">
+              « {run.fileName} » est rouverte. Pour la réécouter{!isComplete && " ou la reprendre"}, choisissez à nouveau
+              ce fichier ci-dessus.
+            </div>
+          )}
+
+          <SavedList
+            items={saved}
+            openId={run?.id ?? null}
+            disabled={isTranscribing}
+            onOpen={openSaved}
+            onDelete={removeSaved}
+          />
+
           {/* Lecteur audio */}
           {audioUrl && (
             <div className="card p-4 space-y-3">
@@ -897,7 +1048,7 @@ export default function TranscriptionApp() {
             {isTranscribing
               ? isWaiting ? "⏸️ En attente…" : "⏳ Transcription en cours…"
               : canResume
-                ? `▶️ Reprendre à la partie ${segments.length + 1}/${run?.total}`
+                ? `▶️ Reprendre à la partie ${segments.length + 1}/${run?.parts.length}`
                 : "▶️ Démarrer la transcription"}
           </button>
           {canResume && (
@@ -958,24 +1109,24 @@ export default function TranscriptionApp() {
             <div className="card p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-medium text-slate-300">
-                  {isComplete ? "✅ Transcription" : `📝 Partie ${segments.length}/${run?.total}`}{" "}
+                  {isComplete ? "✅ Transcription" : `📝 Partie ${segments.length}/${run?.parts.length}`}{" "}
                   — {fileTranscript.split(/\s+/).filter(Boolean).length} mots
                 </h3>
                 <div className="flex gap-2">
                   <button
-                    onClick={() => exportTXT(fileTranscript, `${selectedFile?.name ?? "transcription"}.txt`)}
+                    onClick={() => exportTXT(fileTranscript, `${documentName}.txt`)}
                     className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
                   >
                     📄 TXT
                   </button>
                   <button
-                    onClick={() => exportWord(fileTranscript, selectedFile?.name ?? "transcription")}
+                    onClick={() => exportWord(fileTranscript, documentName)}
                     className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
                   >
                     📝 Word
                   </button>
                   <button
-                    onClick={() => exportPDF(fileTranscript, selectedFile?.name ?? "transcription")}
+                    onClick={() => exportPDF(fileTranscript, documentName)}
                     className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
                   >
                     📑 PDF
@@ -989,7 +1140,14 @@ export default function TranscriptionApp() {
                 </div>
               </div>
               <p className="text-xs text-slate-500">
-                Réécoutez chaque passage et corrigez le texte directement. Les exports reprennent vos corrections.
+                Réécoutez chaque passage et corrigez le texte directement. Les exports reprennent vos corrections.{" "}
+                {isSaveFailing ? (
+                  <span className="text-red-400">
+                    ⚠️ Enregistrement impossible : stockage plein ou bloqué. Exportez votre texte.
+                  </span>
+                ) : (
+                  <span className="text-green-500">Enregistré automatiquement dans ce navigateur.</span>
+                )}
               </p>
               {segments.map((segment, index) => (
                 <div key={index} className="space-y-1">
