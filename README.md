@@ -54,6 +54,14 @@ de 40 caractères, 6 secondes au plus). Les coupures suivent la ponctuation et l
 « Gemini mot à mot », le calage utilise l'instant de chaque mot, et les mots corrigés sont
 replacés entre leurs voisins. Avec les autres moteurs, il est estimé (`lib/subtitles.ts`).
 
+## Compte rendu de réunion
+
+Gemini rédige un projet en français ou en arabe : résumé, points abordés, décisions, actions et
+questions en suspens (`lib/minutes.ts`). Seul le texte est envoyé. Chaque point renvoie aux
+passages sources et en cite quelques mots. Si la citation est introuvable dans ces passages, le
+point est marqué « à vérifier », y compris dans l'export Word. Ce contrôle détecte une source
+inventée, pas une mauvaise interprétation : la relecture reste nécessaire.
+
 ## Sauvegarde automatique
 
 Les transcriptions, avec leurs corrections, et la dictée au micro sont gardées en

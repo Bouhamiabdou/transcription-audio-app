@@ -49,13 +49,13 @@ export function packTimes(pieces: Timed[], origin: number): { source: string; ti
 }
 
 /** Forme comparable d'un mot : sans ponctuation, voyelles arabes ni majuscules. */
-const normalize = (word: string) =>
+export const normalizeWord = (word: string) =>
   word.toLowerCase().replace(/[\p{P}\p{S}\u064B-\u065F\u0670\u0640]/gu, "") || word;
 
 /** Paires de mots identiques, dans l'ordre (plus longue sous-suite commune). */
 function matchWords(before: string[], after: string[]): [number, number][] {
-  const a = before.map(normalize);
-  const b = after.map(normalize);
+  const a = before.map(normalizeWord);
+  const b = after.map(normalizeWord);
   const size = b.length + 1;
   const best = new Uint32Array((a.length + 1) * size);
   for (let i = a.length - 1; i >= 0; i--) {

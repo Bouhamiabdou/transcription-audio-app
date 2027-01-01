@@ -36,6 +36,7 @@ export default function SavedList({ items, openId, disabled, onOpen, onDelete }:
                   : `partie ${countDone(item.segments)}/${item.run.parts.length}`}
                 {item.run.isTrial && " · essai"}
                 {item.run.hasSpeakers && " · voix"}
+                {item.minutes && " · compte rendu"}
                 {item.isEdited && " · corrigée"}
               </p>
             </div>

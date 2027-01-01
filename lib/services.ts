@@ -209,9 +209,25 @@ async function requestGemini(key: string, body: object): Promise<OutputContent[]
   });
   const data: Interaction = await res.json();
   if (data.status && data.status !== "completed") {
-    throw new ServiceError("Gemini n'a pas terminé cette partie. Réessayez ou choisissez un autre moteur.", 422);
+    throw new ServiceError("Gemini n'a pas terminé sa réponse. Réessayez.", 422);
   }
   return (data.steps ?? []).filter((step) => step.type === "model_output").flatMap((step) => step.content ?? []);
+}
+
+/** Réponse de Gemini au format JSON décrit par `schema`. */
+export async function generateJson(key: string, rules: string, input: string, schema: object): Promise<unknown> {
+  const contents = await requestGemini(key, {
+    model: ENGINES["gemini-guided"].model,
+    system_instruction: rules,
+    input,
+    response_format: { type: "text", mime_type: "application/json", schema },
+    generation_config: { thinking_level: "high" },
+  });
+  try {
+    return JSON.parse(contents.map((content) => content.text ?? "").join(""));
+  } catch {
+    throw new ServiceError("La réponse de Gemini est illisible. Réessayez.", 422);
+  }
 }
 
 /**
