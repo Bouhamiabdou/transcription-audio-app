@@ -1,3 +1,4 @@
+import type { Minutes } from "@/lib/minutes";
 import { ENGINES, type EngineId } from "@/lib/services";
 
 /**
@@ -36,7 +37,14 @@ export type Run = {
 /** Noms donnés aux voix par l'utilisateur. */
 export type SpeakerNames = Record<number, string>;
 
-export type SavedTranscript = { run: Run; segments: Segment[]; isEdited: boolean; savedAt: number; names?: SpeakerNames };
+export type SavedTranscript = {
+  run: Run;
+  segments: Segment[];
+  isEdited: boolean;
+  savedAt: number;
+  names?: SpeakerNames;
+  minutes?: Minutes | null;
+};
 
 const PREFIX = "transcript:";
 

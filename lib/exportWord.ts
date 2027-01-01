@@ -77,19 +77,26 @@ function buildDocxBlob(files: { name: string; content: string }[]): Blob {
 
 // ── DOCX export (no npm dependency) ──────────────────────────────────────────
 
-export function exportWord(text: string, filename: string) {
+/** Avec un titre choisi, les lignes commençant par « ## » deviennent des intertitres. */
+export function exportWord(text: string, filename: string, title?: string) {
   const baseName = filename.replace(/\.[^.]+$/, "");
   // Les caractères de contrôle sont interdits en XML et rendraient le fichier illisible
   const x = (s: string) => s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-  const isArabic = (s: string) => /[\u0600-\u06FF]/.test(s);
+  // Sens de lecture de la langue dominante : un nom arabe ne doit pas inverser une phrase française
+  const count = (s: string, letters: RegExp) => s.match(letters)?.length ?? 0;
+  const isArabic = (s: string) => {
+    const arabic = count(s, /[\u0621-\u064A]/g);
+    return arabic > 0 && arabic >= count(s, /\p{Script=Latin}/gu);
+  };
 
   const paras = text
     .split(/\n+/)
     .filter((p) => p.trim())
+    .map((p) => ({ isHeading: !!title && p.startsWith("## "), p: title ? p.replace(/^## /, "") : p }))
     .map(
-      (p) => `<w:p><w:pPr>${isArabic(p) ? "<w:bidi/>" : ""}<w:spacing w:after="200"/><w:jc w:val="both"/></w:pPr>` +
-              `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="24"/><w:szCs w:val="24"/>${isArabic(p) ? "<w:rtl/>" : ""}</w:rPr>` +
+      ({ p, isHeading }) => `<w:p><w:pPr>${isHeading ? `<w:keepNext/>` : ""}${isArabic(p) ? "<w:bidi/>" : ""}${isHeading ? `<w:spacing w:before="240" w:after="120"/>` : `<w:spacing w:after="200"/><w:jc w:val="both"/>`}</w:pPr>` +
+              `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>${isHeading ? "<w:b/><w:bCs/>" : ""}<w:sz w:val="24"/><w:szCs w:val="24"/>${isArabic(p) ? "<w:rtl/>" : ""}</w:rPr>` +
               `<w:t xml:space="preserve">${x(p)}</w:t></w:r></w:p>`
     )
     .join("\n");
@@ -101,8 +108,8 @@ export function exportWord(text: string, filename: string) {
             xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
     <w:p>
-      <w:pPr><w:pStyle w:val="Heading1"/><w:spacing w:after="200"/></w:pPr>
-      <w:r><w:t>Transcription Audio</w:t></w:r>
+      <w:pPr><w:pStyle w:val="Heading1"/>${title && isArabic(title) ? "<w:bidi/>" : ""}<w:spacing w:after="200"/></w:pPr>
+      <w:r>${title ? `<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="32"/><w:szCs w:val="32"/>${isArabic(title) ? "<w:rtl/>" : ""}</w:rPr>` : ""}<w:t>${x(title ?? "Transcription Audio")}</w:t></w:r>
     </w:p>
     <w:p>
       <w:pPr><w:spacing w:after="400"/></w:pPr>

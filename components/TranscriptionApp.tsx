@@ -10,6 +10,8 @@ import { openAudio, planParts, speechWav, type AudioSource } from "@/lib/audioSo
 import { SPEAKER_PART_SEC, formatTranscript, joinSamples, pickSamples, toSegments } from "@/lib/speakers";
 import { SUBTITLE_FORMATS, hasWordTimes, toSrt, type SubtitleFormat } from "@/lib/subtitles";
 import SplitTab from "@/components/SplitTab";
+import { writeMinutes, type Minutes, type MinutesLanguage } from "@/lib/minutes";
+import MinutesPanel from "@/components/MinutesPanel";
 import ReviewBar from "@/components/ReviewBar";
 import SavedList, { formatSavedAt } from "@/components/SavedList";
 import {
@@ -201,6 +203,10 @@ export default function TranscriptionApp() {
   const [wantsSpeakers, setWantsSpeakers] = useState(false);
   const [names, setNames] = useState<SpeakerNames>({});
   const [showSubtitles, setShowSubtitles] = useState(false);
+  const [minutes, setMinutes] = useState<Minutes | null>(null);
+  const [showMinutes, setShowMinutes] = useState(false);
+  const [isWritingMinutes, setIsWritingMinutes] = useState(false);
+  const [minutesError, setMinutesError] = useState<string | null>(null);
   const [active, setActive] = useState<number | null>(null); // passage en cours de relecture
   const [vocabulary, setVocabulary] = useState("");
   // Réglages et nombre de parties de la transcription affichée
@@ -286,7 +292,7 @@ export default function TranscriptionApp() {
     const save = () => {
       if (!isPending) return;
       isPending = false;
-      const ok = saveTranscript({ run, segments, isEdited, names, savedAt: Date.now() });
+      const ok = saveTranscript({ run, segments, isEdited, names, minutes, savedAt: Date.now() });
       setIsSaveFailing(!ok);
       setSaved(listSaved());
     };
@@ -297,13 +303,17 @@ export default function TranscriptionApp() {
       window.removeEventListener("pagehide", save);
       save(); // rien ne se perd si le texte change avant la fin du délai
     };
-  }, [run, segments, isEdited, names]);
+  }, [run, segments, isEdited, names, minutes]);
 
   // ── Dernière version des passages, pour la boucle de transcription
   const segmentsRef = useRef(segments);
+  const runIdRef = useRef<string | null>(null);
   useEffect(() => {
     segmentsRef.current = segments;
   }, [segments]);
+  useEffect(() => {
+    runIdRef.current = run?.id ?? null;
+  }, [run]);
 
   // ── Relire le vocabulaire, gardé d'une visite à l'autre
   useEffect(() => {
@@ -432,6 +442,8 @@ export default function TranscriptionApp() {
     setAudioUrl(URL.createObjectURL(file));
     setSegments([]);
     setNames({});
+    setMinutes(null);
+    setMinutesError(null);
     setActive(null);
     setIsEdited(false);
     setRun(null);
@@ -450,6 +462,8 @@ export default function TranscriptionApp() {
     setActive(null);
     setIsEdited(item.isEdited);
     setNames(item.names ?? {});
+    setMinutes(item.minutes ?? null);
+    setMinutesError(null);
     setWantsSpeakers(!!item.run.hasSpeakers);
     setEngine(item.run.engine);
     setIsTrial(item.run.isTrial);
@@ -627,6 +641,8 @@ export default function TranscriptionApp() {
         segmentsRef.current = [];
         setSegments([]);
         setNames({});
+        setMinutes(null);
+        setMinutesError(null);
         setActive(null);
         setIsEdited(false);
         setRun(null);
@@ -687,6 +703,34 @@ export default function TranscriptionApp() {
     const srt = toSrt(segments, format, duration && Number.isFinite(duration) ? duration : null);
     const name = documentName.replace(/\.[^.]+$/, "");
     exportTXT(srt, `${name}_${SUBTITLE_FORMATS[format].suffix}.srt`, "application/x-subrip");
+  };
+
+  const generateMinutes = async (context: string, minutesLanguage: MinutesLanguage) => {
+    if (!run || isWritingMinutes) return;
+    const key = apiKeys.gemini.trim();
+    if (!key) {
+      setMinutesError("Choisissez un moteur Gemini en haut de la page, puis entrez votre clé.");
+      return;
+    }
+    const { id } = run;
+    setIsWritingMinutes(true);
+    setMinutesError(null);
+    try {
+      try { sessionStorage.setItem(PROVIDERS.gemini.storageKey, key); } catch {}
+      const written = await writeMinutes(key, segments, nameOf, context, minutesLanguage);
+      if (runIdRef.current === id) {
+        setMinutes(written);
+      } else {
+        // Une autre transcription a été ouverte entre-temps : ranger le résultat avec la bonne
+        const other = listSaved().find((item) => item.run.id === id);
+        if (other) saveTranscript({ ...other, minutes: written });
+        setSaved(listSaved());
+      }
+    } catch (err) {
+      if (runIdRef.current === id) setMinutesError(err instanceof Error ? err.message : "La rédaction a échoué.");
+    } finally {
+      setIsWritingMinutes(false);
+    }
   };
 
   // ── Relecture ──────────────────────────────────────────────────────────────
@@ -1265,10 +1309,19 @@ export default function TranscriptionApp() {
                     🎬 SRT
                   </button>
                   <button
-                    onClick={() => navigator.clipboard.writeText(fileTranscript)}
+                    onClick={() => setShowMinutes(!showMinutes)}
+                    aria-expanded={showMinutes}
                     className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
                   >
-                    📋
+                    📋 Compte rendu
+                  </button>
+                  <button
+                    onClick={() => navigator.clipboard.writeText(fileTranscript)}
+                    aria-label="Copier la transcription"
+                    title="Copier la transcription"
+                    className="text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors"
+                  >
+                    Copier
                   </button>
                 </div>
               </div>
@@ -1307,6 +1360,22 @@ export default function TranscriptionApp() {
                   <span className="text-green-500">Enregistré automatiquement dans ce navigateur.</span>
                 )}
               </p>
+              {showMinutes && (
+                <MinutesPanel
+                  key={run?.id}
+                  minutes={minutes}
+                  segments={segments}
+                  documentName={documentName}
+                  isBusy={isWritingMinutes}
+                  isReady={!isTranscribing}
+                  hasAudio={!!audioUrl}
+                  error={minutesError}
+                  defaultLanguage="fr"
+                  onWrite={generateMinutes}
+                  onChange={setMinutes}
+                  onListen={goTo}
+                />
+              )}
               {speakerIds.length > 0 && (
                 <div className="bg-slate-800/40 border border-slate-700 rounded-lg p-3 space-y-2">
                   <p className="text-sm text-slate-300">👥 Voix reconnues</p>
