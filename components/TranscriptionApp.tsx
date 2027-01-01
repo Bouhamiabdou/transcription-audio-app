@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { exportWord } from "@/lib/exportWord";
 import {
-  ENGINES, MAX_AUTO_WAIT_MS, PROVIDERS, ServiceError, formatWait, transcribe,
+  ENGINES, MAX_AUTO_WAIT_MS, PROVIDERS, ServiceError, formatWait, parseVocabulary, transcribe,
   type EngineId, type Provider, type SpokenLanguage,
 } from "@/lib/services";
 import { splitAtSilences } from "@/lib/splitAudio";
@@ -44,6 +44,7 @@ const LANGUAGES: Language[] = [
 ];
 
 const TRIAL_SEC = 120;
+const VOCABULARY_KEY = "vocabulary";
 const DIRECT_MAX_BYTES = 24 * 1024 * 1024; // pour Groq : en dessous, envoi sans conversion
 const DIRECT_FORMATS = ["flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "wav", "webm"];
 
@@ -186,6 +187,7 @@ export default function TranscriptionApp() {
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [engine, setEngine] = useState<EngineId>("gemini-literal");
   const [isTrial, setIsTrial] = useState(false);
+  const [vocabulary, setVocabulary] = useState("");
   // Réglages et nombre de parties de la transcription affichée
   const [run, setRun] = useState<{ total: number; engine: EngineId; isTrial: boolean } | null>(null);
   const [isWaiting, setIsWaiting] = useState(false);
@@ -235,6 +237,16 @@ export default function TranscriptionApp() {
       });
     } catch {}
   }, []);
+
+  // ── Relire le vocabulaire, gardé d'une visite à l'autre
+  useEffect(() => {
+    try { setVocabulary(localStorage.getItem(VOCABULARY_KEY) ?? ""); } catch {}
+  }, []);
+
+  const changeVocabulary = (text: string) => {
+    setVocabulary(text);
+    try { localStorage.setItem(VOCABULARY_KEY, text); } catch {}
+  };
 
   // ─────────────────────────── MIC TAB LOGIC ──────────────────────────────────
 
@@ -360,7 +372,9 @@ export default function TranscriptionApp() {
       if (stopRef.current) return null;
       setFileProgressText(`${label} : transcription…`);
       try {
-        return await transcribe(engine, apiKeys[provider].trim(), blob, name, languageRef.current);
+        return await transcribe(
+          engine, apiKeys[provider].trim(), blob, name, languageRef.current, parseVocabulary(vocabulary)
+        );
       } catch (err) {
         if (!(err instanceof ServiceError)) throw err;
         if (err.status === 429 && err.retryMs !== null && err.retryMs <= MAX_AUTO_WAIT_MS) {
@@ -883,6 +897,32 @@ export default function TranscriptionApp() {
               Essai : seulement les 2 premières minutes
             </label>
           </div>
+
+          {/* Vocabulaire */}
+          {provider === "gemini" && (
+            <div className="card px-4 py-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <label htmlFor="vocabulary" className="text-sm text-slate-400">Noms et termes à respecter</label>
+                {vocabulary.trim() && (
+                  <span className="text-xs text-slate-500">{parseVocabulary(vocabulary).length} terme(s)</span>
+                )}
+              </div>
+              <textarea
+                id="vocabulary"
+                dir="auto"
+                rows={4}
+                value={vocabulary}
+                disabled={isTranscribing}
+                onChange={(e) => changeVocabulary(e.target.value)}
+                placeholder={"Un par ligne, par exemple :\nAïn Chock\nعين الشق"}
+                className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60"
+              />
+              <p className="text-xs text-slate-500">
+                Noms de personnes, de lieux, d&apos;organismes et termes de métier. La liste reste dans ce navigateur
+                et n&apos;est envoyée qu&apos;à Google, avec l&apos;audio.
+              </p>
+            </div>
+          )}
 
           {/* Language selection for file tab */}
           <div className="flex items-center justify-between card px-4 py-3">

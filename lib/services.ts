@@ -48,6 +48,17 @@ export type SpokenLanguage = {
   isDarija?: boolean;
 };
 
+const MAX_VOCABULARY = 1000; // limite de Gemini Transcribe
+
+/** Un terme par ligne ou séparé par une virgule. Dans « faute → terme », seul le terme est gardé. */
+export function parseVocabulary(text: string): string[] {
+  const terms = text
+    .split(/[\n,،;؛]+/)
+    .map((line) => (line.split(/→|[-=]>/).pop() ?? "").trim())
+    .filter(Boolean);
+  return [...new Set(terms)].slice(0, MAX_VOCABULARY);
+}
+
 /** Au-delà, on n'attend pas automatiquement : il s'agit sans doute d'une limite quotidienne. */
 export const MAX_AUTO_WAIT_MS = 65 * 60 * 1000;
 
@@ -157,6 +168,10 @@ Les locuteurs parlent en darija marocaine :
 - N'écris de l'arabe classique que si le locuteur le parle réellement, par exemple quand il lit ou cite un texte.
 - Écris en lettres latines les mots prononcés en français ou dans une autre langue européenne.`;
 
+const vocabularyRules = (terms: string[]) => `
+Noms et termes à écrire exactement ainsi, uniquement quand ils sont réellement prononcés :
+${terms.map((term) => `- ${term}`).join("\n")}`;
+
 function toBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -171,7 +186,9 @@ type Interaction = {
   steps?: { type: string; content?: { type: string; text?: string }[] }[];
 };
 
-async function sendToGemini(engine: EngineId, key: string, audio: Blob, lang: SpokenLanguage) {
+async function sendToGemini(
+  engine: EngineId, key: string, audio: Blob, lang: SpokenLanguage, vocabulary: string[]
+) {
   const options =
     engine === "gemini-literal"
       ? {
@@ -179,11 +196,15 @@ async function sendToGemini(engine: EngineId, key: string, audio: Blob, lang: Sp
             transcription_config: {
               mode: { type: "verbatim" },
               language_codes: lang.geminiLang ? [lang.geminiLang] : [],
+              ...(vocabulary.length > 0 && { custom_vocabulary: vocabulary }),
             },
           },
         }
       : {
-          system_instruction: VERBATIM_RULES + (lang.isDarija ? `\n${DARIJA_RULES}` : ""),
+          system_instruction:
+            VERBATIM_RULES +
+            (lang.isDarija ? `\n${DARIJA_RULES}` : "") +
+            (vocabulary.length > 0 ? `\n${vocabularyRules(vocabulary)}` : ""),
           generation_config: { temperature: 0, thinking_level: "low" },
         };
   const input: object[] = [{ type: "audio", data: await toBase64(audio), mime_type: "audio/wav" }];
@@ -207,8 +228,10 @@ async function sendToGemini(engine: EngineId, key: string, audio: Blob, lang: Sp
   return text === "[silence]" ? "" : text;
 }
 
-export function transcribe(engine: EngineId, key: string, audio: Blob, name: string, lang: SpokenLanguage) {
+export function transcribe(
+  engine: EngineId, key: string, audio: Blob, name: string, lang: SpokenLanguage, vocabulary: string[]
+) {
   return ENGINES[engine].provider === "groq"
     ? sendToGroq(ENGINES[engine].model, key, audio, name, lang)
-    : sendToGemini(engine, key, audio, lang);
+    : sendToGemini(engine, key, audio, lang, vocabulary);
 }

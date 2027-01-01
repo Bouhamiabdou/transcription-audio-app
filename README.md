@@ -34,6 +34,9 @@ transcription en mode mot à mot, et un modèle général qui reçoit la consign
 traduire ni corriger (`lib/services.ts`). L'arabe marocain ne figure pas dans la liste des
 langues annoncées par Google : comparez les deux sur un essai de 2 minutes, et relisez.
 
+Le champ « Noms et termes à respecter » aide Gemini à écrire les noms propres et les termes
+de métier. La liste est gardée en `localStorage` et n'est envoyée qu'à Google.
+
 ## Découpage et limites d'usage
 
 L'audio est décodé dans le navigateur, converti en mono 16 kHz, puis découpé en parties de
