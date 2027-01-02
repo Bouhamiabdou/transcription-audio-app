@@ -5,6 +5,7 @@
  * mémoire : la taille n'est donc pas un problème. Les autres formats doivent être décodés en
  * entier, et leurs parties sont produites en WAV mono 16 kHz.
  */
+import { encodeFlac } from "@/lib/flac";
 
 export const SPEECH_RATE = 16000;
 
@@ -71,12 +72,20 @@ function pcmFormat(rate: number, channels: number, bits: number): Uint8Array<Arr
 
 /** Encode des échantillons mono 16 kHz en WAV 16 bits. */
 export function speechWav(samples: Float32Array): Blob {
-  const pcm = new DataView(new ArrayBuffer(samples.length * 2));
+  const pcm = toPcm16(samples); // petit-boutiste, comme le WAV, sur tous les appareils visés
+  return new Blob([wavHeader(pcmFormat(SPEECH_RATE, 1, 16), pcm.byteLength), pcm], { type: "audio/wav" });
+}
+
+/** Le même son, compressé sans perte. */
+export const speechFlac = (samples: Float32Array): Promise<Blob> => encodeFlac(toPcm16(samples));
+
+function toPcm16(samples: Float32Array): Int16Array<ArrayBuffer> {
+  const pcm = new Int16Array(samples.length);
   for (let i = 0; i < samples.length; i++) {
     const s = Math.max(-1, Math.min(1, samples[i]));
-    pcm.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
   }
-  return new Blob([wavHeader(pcmFormat(SPEECH_RATE, 1, 16), pcm.byteLength), pcm.buffer], { type: "audio/wav" });
+  return pcm;
 }
 
 /** Son non compressé, de `start` à `start + bytes` : des blocs de taille fixe, que l'on peut couper partout. */

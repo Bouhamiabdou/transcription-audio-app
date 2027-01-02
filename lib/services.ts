@@ -8,14 +8,14 @@ export const ENGINES = {
     model: "gemini-transcribe-1",
     title: "📝 Gemini mot à mot",
     detail: "Modèle de transcription de Google, en mode littéral.",
-    partSec: 120,
+    partSec: 600,
   },
   "gemini-guided": {
     provider: "gemini",
     model: "gemini-helium",
     title: "🇲🇦 Gemini avec consigne",
     detail: "Reçoit la consigne de ne jamais traduire ni corriger la darija.",
-    partSec: 120,
+    partSec: 600,
   },
   "groq-precise": {
     provider: "groq",
@@ -239,7 +239,7 @@ export async function transcribeWords(
 ): Promise<Word[] | string> {
   const contents = await requestGemini(key, {
     model: ENGINES["gemini-literal"].model,
-    input: [{ type: "audio", data: await toBase64(audio), mime_type: "audio/wav" }],
+    input: [{ type: "audio", data: await toBase64(audio), mime_type: audio.type }],
     generation_config: {
       transcription_config: {
         mode: {
@@ -297,7 +297,7 @@ async function sendToGemini(
             (vocabulary.length > 0 ? `\n${vocabularyRules(vocabulary)}` : ""),
           generation_config: { temperature: 0, thinking_level: "low" },
         };
-  const input: object[] = [{ type: "audio", data: await toBase64(audio), mime_type: "audio/wav" }];
+  const input: object[] = [{ type: "audio", data: await toBase64(audio), mime_type: audio.type }];
   if (engine === "gemini-guided") input.push({ type: "text", text: "Transcris cet enregistrement mot à mot." });
 
   const contents = await requestGemini(key, { model: ENGINES[engine].model, input, ...options });

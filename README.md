@@ -28,7 +28,7 @@ sur <https://aistudio.google.com/api-keys> (Gemini) et <https://console.groq.com
 
 ## Identification des voix
 
-Avec « Gemini mot à mot », l'application peut indiquer qui parle, par parties de 5 minutes.
+Avec « Gemini mot à mot », l'application peut indiquer qui parle, par parties de 10 minutes.
 Gemini numérote les voix au hasard à chaque requête : chaque partie est donc précédée d'un
 court extrait de chaque voix déjà connue, retiré ensuite du texte (`lib/speakers.ts`). Les
 noms et l'attribution de chaque passage sont modifiables.
@@ -82,8 +82,9 @@ de métier. La liste est gardée en `localStorage` et n'est envoyée qu'à Googl
 
 ## Découpage et limites d'usage
 
-L'audio est découpé dans le navigateur en parties de 2 minutes pour Gemini et de 10 minutes
-pour Groq, aux moments les plus calmes, puis converti en mono 16 kHz partie par partie.
+L'audio est découpé dans le navigateur en parties de 10 minutes, aux moments les plus calmes,
+puis converti en mono 16 kHz partie par partie. Pour Gemini, chaque partie est compressée en
+FLAC, sans perte, afin de rester sous la limite de 20 Mo par requête (`lib/flac.ts`).
 WAV et MP3 sont lus par morceaux, quelle que soit leur taille ; les autres formats doivent
 être décodés en entier, ce qui limite leur durée selon la mémoire disponible.
 Avec Groq, un fichier de moins de 24 Mo et de 10 minutes au plus part tel quel.
