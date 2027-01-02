@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   DamagedWavError, openAudio, planParts, repairWav, type AudioSource, type RawFormat,
 } from "@/lib/audioSource";
+import { deliver, isApp } from "@/lib/phone";
 
 type Part = { name: string; start: number; end: number; blob: Blob; url: string };
 
@@ -32,13 +33,6 @@ const formatDuration = (seconds: number) => {
 };
 
 const formatSize = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
-
-const download = ({ url, name }: { url: string; name: string }) => {
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  link.click();
-};
 
 export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) => void }) {
   const [file, setFile] = useState<File | null>(null);
@@ -134,9 +128,10 @@ export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) 
   const saveAll = () =>
     run("Enregistrement…", async () => {
       const picker = (window as WindowWithPicker).showDirectoryPicker;
+      if (isApp()) return deliver(parts);
       if (!picker) {
         for (const part of parts) {
-          download(part);
+          await deliver([part]);
           await new Promise((resolve) => setTimeout(resolve, 400));
         }
         return;
@@ -199,8 +194,8 @@ export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) 
           </>
         ) : (
           <>
-            <p className="text-slate-300 text-sm">Glisser un fichier à découper ici</p>
-            <p className="text-slate-500 text-xs mt-1">ou cliquer pour sélectionner</p>
+            <p className="text-slate-300 text-sm">Choisir un fichier à découper</p>
+            <p className="text-slate-500 text-xs mt-1">ou le glisser ici</p>
             <p className="text-slate-500 text-xs mt-2">
               WAV et MP3 : toutes tailles, qualité d&apos;origine. Autres formats : parties en WAV mono 16 kHz.
             </p>
@@ -278,7 +273,7 @@ export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) 
         <div className="card px-4 py-3 flex flex-wrap items-center justify-between gap-2">
           <p className="text-sm text-green-400">✅ Fichier réparé. L&apos;original n&apos;a pas été modifié.</p>
           <div className="flex gap-2">
-            <button onClick={() => download({ url: repaired.url, name: repaired.file.name })} className={button}>
+            <button onClick={() => run("Préparation du fichier…", () => deliver([{ name: repaired.file.name, blob: repaired.file }]))} disabled={!!busy} className={button}>
               ⬇️ Télécharger
             </button>
             <button onClick={() => onTranscribe(repaired.file)} className={button}>📝 Transcrire en entier</button>
@@ -368,7 +363,7 @@ export default function SplitTab({ onTranscribe }: { onTranscribe: (file: File) 
                   {formatDuration(part.end)} · {formatSize(part.blob.size)}
                 </p>
                 <div className="flex gap-2">
-                  <button onClick={() => download(part)} className={button}>⬇️ Télécharger</button>
+                  <button onClick={() => run("Préparation du fichier…", () => deliver([part]))} disabled={!!busy} className={button}>⬇️ Télécharger</button>
                   <button
                     onClick={() => onTranscribe(new File([part.blob], part.name, { type: part.blob.type }))}
                     className={button}

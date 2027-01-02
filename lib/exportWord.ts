@@ -1,3 +1,5 @@
+import { deliver } from "@/lib/phone";
+
 // Export .docx sans dépendance : un fichier Word est une archive ZIP de fichiers XML.
 
 function crc32(data: Uint8Array): number {
@@ -147,10 +149,5 @@ export function exportWord(text: string, filename: string, title?: string) {
     { name: "word/_rels/document.xml.rels", content: wordRelsXml },
   ]);
 
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${baseName}.docx`;
-  a.click();
-  URL.revokeObjectURL(url);
+  return deliver([{ name: `${baseName}.docx`, blob }]);
 }

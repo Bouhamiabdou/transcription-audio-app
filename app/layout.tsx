@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import AndroidBack from "@/components/AndroidBack";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -29,7 +30,10 @@ export default function RootLayout({
 }) {
   return (
     <html lang="fr">
-      <body className="min-h-screen min-h-dvh">{children}</body>
+      <body className="min-h-screen min-h-dvh">
+        <AndroidBack />
+        {children}
+      </body>
     </html>
   );
 }
