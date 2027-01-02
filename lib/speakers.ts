@@ -12,8 +12,8 @@ import { packTimes } from "@/lib/subtitles";
 /** Mot reconnu, avec ce qui le suit (espace, ponctuation). Temps en secondes depuis le début de l'envoi. */
 export type Word = { text: string; label: string; start: number; end: number };
 
-/** Parties de 5 minutes : avec 8 extraits, l'envoi reste sous la limite de 20 Mo de Gemini. */
-export const SPEAKER_PART_SEC = 300;
+/** Avec 8 extraits et une dernière partie un peu plus longue, l'envoi reste sous les 15 minutes permises par Gemini. */
+export const SPEAKER_PART_SEC = 600;
 
 const MAX_SPEAKERS = 8;
 const SAMPLE_SEC = 8;

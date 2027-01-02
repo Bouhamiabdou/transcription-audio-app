@@ -6,7 +6,7 @@ import {
   ENGINES, MAX_AUTO_WAIT_MS, PROVIDERS, ServiceError, formatWait, parseVocabulary, transcribe, transcribeWords,
   type EngineId, type Provider, type SpokenLanguage,
 } from "@/lib/services";
-import { openAudio, planParts, speechWav, type AudioSource } from "@/lib/audioSource";
+import { openAudio, planParts, speechFlac, speechWav, type AudioSource } from "@/lib/audioSource";
 import { SPEAKER_PART_SEC, formatTranscript, joinSamples, pickSamples, toSegments } from "@/lib/speakers";
 import { SUBTITLE_FORMATS, hasWordTimes, toSrt, type SubtitleFormat } from "@/lib/subtitles";
 import SplitTab from "@/components/SplitTab";
@@ -519,7 +519,7 @@ export default function TranscriptionApp() {
     const clips = await Promise.all(samples.map((sample) => source.samples(sample.range)));
     const whole = { start: range.start, end: range.end ?? source.duration };
     const { audio, windows, lead } = joinSamples(clips, await source.samples(whole));
-    const blob = speechWav(audio);
+    const blob = await speechFlac(audio);
     const words = await withRetries(job, index, () => transcribeWords(key, blob, languageRef.current, terms, true));
     if (words === null || typeof words === "string") return null;
     return toSegments(words, { index, range: whole }, known, { samples, windows, lead });
@@ -591,10 +591,12 @@ export default function TranscriptionApp() {
     return {
       parts: ranges,
       source,
-      getAudio: async (index) => ({
-        blob: speechWav(await source.samples(ranges[index])),
-        name: `partie_${index + 1}.wav`,
-      }),
+      getAudio: async (index) => {
+        const samples = await source.samples(ranges[index]);
+        return provider === "gemini"
+          ? { blob: await speechFlac(samples), name: `partie_${index + 1}.flac` }
+          : { blob: speechWav(samples), name: `partie_${index + 1}.wav` };
+      },
     };
   };
 
@@ -1261,6 +1263,12 @@ export default function TranscriptionApp() {
           {/* File transcript result */}
           {segments.length > 0 && (
             <div className="card p-4 space-y-4">
+              {run?.isTrial && (
+                <p className="bg-amber-950/50 border border-amber-800 text-amber-200 text-sm px-3 py-2 rounded-lg">
+                  Essai : seules les 2 premières minutes sont transcrites. Pour tout le fichier, décochez
+                  « Essai » puis relancez la transcription.
+                </p>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-medium text-slate-300">
                   {isComplete ? "✅ Transcription" : `📝 Partie ${doneParts}/${run?.parts.length}`}{" "}

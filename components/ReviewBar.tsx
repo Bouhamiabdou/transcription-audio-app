@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { isApp } from "@/lib/phone";
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const SKIP_SEC = 5;
@@ -152,9 +153,11 @@ export default function ReviewBar({
             <button onMouseDown={keepFocus} onClick={onValidate} className={`${button} bg-green-700 hover:bg-green-600`} title="Ctrl + Entrée">
               ✓ Relu, suivant
             </button>
-            <button onClick={() => setShowHelp(!showHelp)} aria-expanded={showHelp} aria-label="Raccourcis clavier" className={button}>
-              ⌨️
-            </button>
+            {!isApp() && (
+              <button onClick={() => setShowHelp(!showHelp)} aria-expanded={showHelp} aria-label="Raccourcis clavier" className={button}>
+                ⌨️
+              </button>
+            )}
           </div>
         </div>
       </div>
