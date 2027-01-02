@@ -1,8 +1,10 @@
 package ma.bouhami.transcription;
 
 import android.Manifest;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ResolveInfo;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -10,6 +12,7 @@ import android.os.SystemClock;
 import android.print.PrintAttributes;
 import android.print.PrintManager;
 import android.speech.RecognitionListener;
+import android.speech.RecognitionService;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.view.WindowManager;
@@ -24,6 +27,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.util.ArrayList;
+import java.util.List;
 
 /** Ce que la vue web d'Android ne sait pas faire : dicter, imprimer, garder l'écran allumé. */
 @CapacitorPlugin(name = "Phone", permissions = @Permission(alias = "microphone", strings = { Manifest.permission.RECORD_AUDIO }))
@@ -31,12 +35,17 @@ public class PhonePlugin extends Plugin {
 
     private static final long MAX_SILENCE_MS = 60_000;
     private static final long RESTART_DELAY_MS = 150;
+    private static final long RETRY_DELAY_MS = 500;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private SpeechRecognizer recognizer;
     private Intent request;
     private boolean isStopping;
     private long lastSpeech;
+    // Services de dictée à essayer dans l'ordre, null étant celui choisi dans les réglages du téléphone
+    private final List<ComponentName> services = new ArrayList<>();
+    private int attempt;
+    private int firstError;
     private WebView printView; // gardée jusqu'à l'impression suivante, sinon Android l'efface trop tôt
 
     // ─── Dictée ───────────────────────────────────────────────────────────────
@@ -68,10 +77,46 @@ public class PhonePlugin extends Plugin {
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
         isStopping = false;
         lastSpeech = SystemClock.elapsedRealtime();
-        recognizer = SpeechRecognizer.createSpeechRecognizer(getContext());
-        recognizer.setRecognitionListener(new Listener());
-        recognizer.startListening(request);
+        listServices();
+        attempt = 0;
+        listen();
         call.resolve();
+    }
+
+    /** Le service du téléphone, deux fois car il peut être encore occupé, puis les autres, Google d'abord. */
+    private void listServices() {
+        services.clear();
+        services.add(null);
+        services.add(null);
+        Intent query = new Intent(RecognitionService.SERVICE_INTERFACE);
+        for (ResolveInfo found : getContext().getPackageManager().queryIntentServices(query, 0)) {
+            ComponentName name = new ComponentName(found.serviceInfo.packageName, found.serviceInfo.name);
+            if (name.getPackageName().startsWith("com.google.")) services.add(2, name);
+            else services.add(name);
+        }
+    }
+
+    /** Un objet neuf à chaque écoute : certains téléphones refusent de réutiliser le précédent. */
+    private void listen() {
+        release();
+        ComponentName service = services.get(attempt);
+        recognizer = service == null
+            ? SpeechRecognizer.createSpeechRecognizer(getContext())
+            : SpeechRecognizer.createSpeechRecognizer(getContext(), service);
+        recognizer.setRecognitionListener(new Listener(recognizer));
+        recognizer.startListening(request);
+    }
+
+    private void tryNextService(int error) {
+        // L'accès au micro est déjà accordé à l'application : même un refus (9) vient du service lui-même
+        if (attempt == 0) firstError = error;
+        attempt++;
+        if (attempt < services.size()) {
+            listenAgain(RETRY_DELAY_MS);
+        } else {
+            // 12 et 13 : ERROR_LANGUAGE_NOT_SUPPORTED et ERROR_LANGUAGE_UNAVAILABLE
+            finish(firstError == 12 || firstError == 13 ? "language-not-supported" : "service " + firstError);
+        }
     }
 
     @PluginMethod
@@ -92,7 +137,7 @@ public class PhonePlugin extends Plugin {
     }
 
     /** Android s'arrête à chaque phrase : on relance tant que l'utilisateur n'a pas arrêté. */
-    private void listenAgain() {
+    private void listenAgain(long delay) {
         if (isStopping) {
             finish(null);
             return;
@@ -101,8 +146,8 @@ public class PhonePlugin extends Plugin {
         main.postDelayed(() -> {
             if (recognizer != current || current == null) return;
             if (isStopping) finish(null);
-            else current.startListening(request);
-        }, RESTART_DELAY_MS);
+            else listen();
+        }, delay);
     }
 
     private void finish(String error) {
@@ -113,8 +158,9 @@ public class PhonePlugin extends Plugin {
     }
 
     private void release() {
-        if (recognizer != null) recognizer.destroy();
+        SpeechRecognizer old = recognizer;
         recognizer = null;
+        if (old != null) old.destroy();
     }
 
     private void sendText(Bundle results, boolean isFinal) {
@@ -129,19 +175,27 @@ public class PhonePlugin extends Plugin {
 
     private class Listener implements RecognitionListener {
 
+        private final SpeechRecognizer owner;
+
+        Listener(SpeechRecognizer owner) {
+            this.owner = owner;
+        }
+
         @Override
         public void onPartialResults(Bundle results) {
-            sendText(results, false);
+            if (recognizer == owner) sendText(results, false);
         }
 
         @Override
         public void onResults(Bundle results) {
+            if (recognizer != owner) return;
             sendText(results, true);
-            listenAgain();
+            listenAgain(RESTART_DELAY_MS);
         }
 
         @Override
         public void onError(int error) {
+            if (recognizer != owner) return;
             if (isStopping) {
                 finish(null);
                 return;
@@ -151,23 +205,15 @@ public class PhonePlugin extends Plugin {
                 case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
                 case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
                     if (SystemClock.elapsedRealtime() - lastSpeech > MAX_SILENCE_MS) finish("no-speech");
-                    else listenAgain();
-                    break;
-                case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
-                    finish("not-allowed");
+                    else listenAgain(RESTART_DELAY_MS);
                     break;
                 case SpeechRecognizer.ERROR_NETWORK:
                 case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
                 case SpeechRecognizer.ERROR_SERVER:
-                case 11: // ERROR_SERVER_DISCONNECTED
                     finish("network");
                     break;
-                case 12: // ERROR_LANGUAGE_NOT_SUPPORTED
-                case 13: // ERROR_LANGUAGE_UNAVAILABLE
-                    finish("language-not-supported");
-                    break;
                 default:
-                    finish("code " + error);
+                    tryNextService(error);
             }
         }
 

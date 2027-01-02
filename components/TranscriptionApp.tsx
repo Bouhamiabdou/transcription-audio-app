@@ -325,7 +325,11 @@ export default function TranscriptionApp() {
         "service-not-allowed": "La dictée n'est pas disponible sur ce téléphone. Installez ou activez l'application Google.",
         "language-not-supported": "Cette langue n'est pas disponible pour la dictée sur ce téléphone.",
       };
-      setMicError(msgs[e.error] ?? `Erreur: ${e.error}`);
+      setMicError(
+        e.error.startsWith("service ")
+          ? `La dictée du téléphone ne répond pas (code ${e.error.slice(8)}). Vérifiez que l'application Google est installée, à jour et autorisée à utiliser le microphone.`
+          : msgs[e.error] ?? `Erreur: ${e.error}`
+      );
       setIsListening(false);
     };
     recognition.onresult = (event) => {
