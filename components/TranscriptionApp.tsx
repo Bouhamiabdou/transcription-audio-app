@@ -12,6 +12,8 @@ import { SUBTITLE_FORMATS, hasWordTimes, toSrt, type SubtitleFormat } from "@/li
 import SplitTab from "@/components/SplitTab";
 import { writeMinutes, type Minutes, type MinutesLanguage } from "@/lib/minutes";
 import MinutesPanel from "@/components/MinutesPanel";
+import Link from "next/link";
+import { Phone, deliver, getDictation, isApp, type Dictation } from "@/lib/phone";
 import ReviewBar from "@/components/ReviewBar";
 import SavedList, { formatSavedAt } from "@/components/SavedList";
 import {
@@ -70,33 +72,6 @@ type Job = {
 const formatPosition = (seconds: number) =>
   `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 
-// ─── Speech Recognition interfaces ───────────────────────────────────────────
-
-interface SpeechRecognitionEvent extends Event {
-  resultIndex: number;
-  results: SpeechRecognitionResultList;
-}
-interface SpeechRecognitionErrorEvent extends Event {
-  error: string;
-}
-interface SpeechRecognitionInstance extends EventTarget {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  start(): void;
-  stop(): void;
-  onstart: (() => void) | null;
-  onend: (() => void) | null;
-  onerror: ((e: SpeechRecognitionErrorEvent) => void) | null;
-  onresult: ((e: SpeechRecognitionEvent) => void) | null;
-}
-declare global {
-  interface Window {
-    SpeechRecognition: new () => SpeechRecognitionInstance;
-    webkitSpeechRecognition: new () => SpeechRecognitionInstance;
-  }
-}
-
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function formatTime(date: Date) {
@@ -114,15 +89,8 @@ function formatDuration(seconds: number) {
   return h > 0 ? `${h}h${m.toString().padStart(2, "0")}m` : `${m}m${s.toString().padStart(2, "0")}s`;
 }
 
-function exportTXT(text: string, filename: string, type = "text/plain") {
-  const blob = new Blob([text], { type: `${type};charset=utf-8` });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
-}
+const exportTXT = (text: string, name: string, type = "text/plain") =>
+  deliver([{ name, blob: new Blob([text], { type: `${type};charset=utf-8` }) }]);
 
 function escapeHtml(value: string) {
   return value
@@ -155,6 +123,10 @@ ${text
   .join("\n")}
 </body>
 </html>`;
+  if (isApp()) {
+    void Phone.print({ html, name: filename }); // Android propose « Enregistrer au format PDF »
+    return;
+  }
   const blob = new Blob([html], { type: "text/html;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const win = window.open(url, "_blank");
@@ -183,7 +155,7 @@ export default function TranscriptionApp() {
   const [interim, setInterim] = useState("");
   const [isSupported, setIsSupported] = useState(true);
   const [micError, setMicError] = useState<string | null>(null);
-  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const recognitionRef = useRef<Dictation | null>(null);
   const idCounterRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const restartRef = useRef(false);
@@ -251,8 +223,7 @@ export default function TranscriptionApp() {
 
   // ── Check browser support
   useEffect(() => {
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) setIsSupported(false);
+    if (!getDictation()) setIsSupported(false);
   }, []);
 
   // ── Auto-scroll mic transcript
@@ -329,7 +300,7 @@ export default function TranscriptionApp() {
 
   const startListening = useCallback(() => {
     setMicError(null);
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const SR = getDictation();
     if (!SR) return;
 
     const recognition = new SR();
@@ -351,6 +322,8 @@ export default function TranscriptionApp() {
         "not-allowed": "Accès au microphone refusé.",
         "no-speech": "Aucune parole détectée.",
         network: "Erreur réseau.",
+        "service-not-allowed": "La dictée n'est pas disponible sur ce téléphone. Installez ou activez l'application Google.",
+        "language-not-supported": "Cette langue n'est pas disponible pour la dictée sur ce téléphone.",
       };
       setMicError(msgs[e.error] ?? `Erreur: ${e.error}`);
       setIsListening(false);
@@ -389,6 +362,12 @@ export default function TranscriptionApp() {
     if (isListening) stopListening();
     else startListening();
   };
+
+  // ── Écran allumé pendant une dictée ou une transcription : Android suspend sinon l'application
+  const isWorking = isListening || isTranscribing;
+  useEffect(() => {
+    if (isApp()) void Phone.keepAwake({ on: isWorking });
+  }, [isWorking]);
 
   const clearMic = () => {
     stopListening();
@@ -806,10 +785,10 @@ export default function TranscriptionApp() {
   }
 
   return (
-    <div className="flex flex-col min-h-dvh safe-top">
+    <div className="flex flex-col min-h-dvh">
       {/* ── Header ──────────────────────────────────────────────────────── */}
-      <header className="sticky top-0 z-10 bg-slate-950/80 backdrop-blur-sm border-b border-slate-800 px-4 py-3">
-        <div className="max-w-2xl mx-auto flex items-center justify-between gap-3">
+      <header className="safe-top sticky top-0 z-10 bg-slate-950/80 backdrop-blur-sm border-b border-slate-800">
+        <div className="max-w-2xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <div
               className={`w-2 h-2 rounded-full flex-shrink-0 transition-colors ${
@@ -1021,8 +1000,9 @@ export default function TranscriptionApp() {
               </button>
 
               <p className="text-xs text-slate-600">
-                {isListening ? "Tap pour arrêter" : "Tap pour enregistrer"}
+                {isListening ? "Appuyez pour arrêter" : "Appuyez pour dicter"}
               </p>
+              <Link href="/confidentialite" className="text-xs text-slate-500 underline">Confidentialité</Link>
             </div>
           </footer>
         </>
@@ -1057,7 +1037,7 @@ export default function TranscriptionApp() {
               {provider === "gemini"
                 ? "L'audio est envoyé à Google. Avec l'offre gratuite, Google peut l'utiliser pour améliorer ses produits : évitez les enregistrements confidentiels."
                 : "L'audio est envoyé à Groq."}{" "}
-              Clé gardée dans cet onglet uniquement.
+              La clé est oubliée à la fermeture.
             </p>
           </div>
 
@@ -1095,8 +1075,8 @@ export default function TranscriptionApp() {
               </div>
             ) : (
               <div className="space-y-1">
-                <p className="text-slate-300 text-sm">Glisser un fichier audio/vidéo ici</p>
-                <p className="text-slate-500 text-xs">ou cliquer pour sélectionner</p>
+                <p className="text-slate-300 text-sm">Choisir un fichier audio ou vidéo</p>
+                <p className="text-slate-500 text-xs">ou le glisser ici</p>
                 <p className="text-slate-600 text-xs mt-2">MP3, M4A, MP4, WAV, OGG… fichiers volumineux supportés</p>
               </div>
             )}
@@ -1187,7 +1167,7 @@ export default function TranscriptionApp() {
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60"
               />
               <p className="text-xs text-slate-500">
-                Noms de personnes, de lieux, d&apos;organismes et termes de métier. La liste reste dans ce navigateur
+                Noms de personnes, de lieux, d&apos;organismes et termes de métier. La liste reste sur cet appareil
                 et n&apos;est envoyée qu&apos;à Google, avec l&apos;audio.
               </p>
             </div>
@@ -1261,7 +1241,7 @@ export default function TranscriptionApp() {
               )}
               {isWaiting && (
                 <p className="text-xs text-slate-500">
-                  Gardez cet onglet ouvert : la transcription reprendra toute seule.
+                  Gardez l&apos;application ouverte : la transcription reprendra toute seule.
                 </p>
               )}
             </div>
@@ -1357,7 +1337,7 @@ export default function TranscriptionApp() {
                     ⚠️ Enregistrement impossible : stockage plein ou bloqué. Exportez votre texte.
                   </span>
                 ) : (
-                  <span className="text-green-500">Enregistré automatiquement dans ce navigateur.</span>
+                  <span className="text-green-500">Enregistré automatiquement sur cet appareil.</span>
                 )}
               </p>
               {showMinutes && (

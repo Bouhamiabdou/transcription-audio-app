@@ -118,6 +118,19 @@ npm run build && npm start   # version de production
 npm run lint                 # ESLint
 ```
 
+## Application Android
+
+Les mêmes pages, incluses dans une application Capacitor (`ma.bouhami.transcription`).
+
+```bash
+npm run android              # exporte les pages et les copie dans android/
+cd android && ./gradlew assembleDebug
+```
+
+Il faut le SDK Android et un JDK 21. La vue web d'Android ne sait ni dicter, ni imprimer, ni
+télécharger : `PhonePlugin.java` et `lib/phone.ts` s'en chargent (dictée du téléphone, impression
+en PDF, menu de partage). La clé de signature ne doit jamais entrer dans ce dépôt, qui est public.
+
 ## Structure
 
 ```
@@ -129,6 +142,8 @@ components/SplitTab.tsx         onglet Découper
 lib/audioSource.ts              lecture WAV/MP3 par morceaux et découpage aux silences
 lib/subtitles.ts                sous-titres SRT
 lib/exportWord.ts               export .docx, sans dépendance
+lib/phone.ts                    dictée, fichiers et écran : navigateur ou application Android
+app/confidentialite/page.tsx    politique de confidentialité, demandée par Google Play
 public/manifest.json            configuration PWA
 ```
 
