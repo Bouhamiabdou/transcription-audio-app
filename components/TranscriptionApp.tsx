@@ -1362,7 +1362,6 @@ export default function TranscriptionApp() {
                   isReady={!isTranscribing}
                   hasAudio={!!audioUrl}
                   error={minutesError}
-                  defaultLanguage="fr"
                   onWrite={generateMinutes}
                   onChange={setMinutes}
                   onListen={goTo}

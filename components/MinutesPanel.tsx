@@ -15,11 +15,22 @@ type Props = {
   isReady: boolean; // la transcription n'est pas en cours
   hasAudio: boolean;
   error: string | null;
-  defaultLanguage: MinutesLanguage;
   onWrite: (context: string, language: MinutesLanguage) => void;
   onChange: (minutes: Minutes) => void;
   onListen: (index: number) => void;
 };
+
+const LANGUAGE_KEY = "minutes_language";
+
+/** Dernière langue choisie pour un compte rendu, gardée sur l'appareil. */
+function savedLanguage(): MinutesLanguage | null {
+  try {
+    const value = localStorage.getItem(LANGUAGE_KEY);
+    return value === "fr" || value === "ar" ? value : null;
+  } catch {
+    return null;
+  }
+}
 
 const formatTime = (seconds: number) =>
   `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
@@ -29,10 +40,10 @@ const field =
 const button = "text-xs px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 transition-colors";
 
 export default function MinutesPanel({
-  minutes, segments, documentName, isBusy, isReady, hasAudio, error, defaultLanguage, onWrite, onChange, onListen,
+  minutes, segments, documentName, isBusy, isReady, hasAudio, error, onWrite, onChange, onListen,
 }: Props) {
   const [context, setContext] = useState(minutes?.context ?? "");
-  const [language, setLanguage] = useState<MinutesLanguage>(minutes?.language ?? defaultLanguage);
+  const [language, setLanguage] = useState<MinutesLanguage>(() => savedLanguage() ?? minutes?.language ?? "fr");
 
   const unread = segments.filter((segment) => !segment.isReviewed && segment.text.trim()).length;
   const toCheck = minutes ? SECTION_IDS.flatMap((id) => minutes.sections[id]).filter((item) => item.needsCheck).length : 0;
@@ -43,6 +54,11 @@ export default function MinutesPanel({
       i !== index ? [item] : change === null ? [] : [{ ...item, ...change }]
     );
     onChange({ ...minutes, sections: { ...minutes.sections, [id]: items } });
+  };
+
+  const changeLanguage = (chosen: MinutesLanguage) => {
+    setLanguage(chosen);
+    try { localStorage.setItem(LANGUAGE_KEY, chosen); } catch {}
   };
 
   const write = () => {
@@ -76,7 +92,7 @@ export default function MinutesPanel({
           <select
             value={language}
             disabled={isBusy}
-            onChange={(e) => setLanguage(e.target.value as MinutesLanguage)}
+            onChange={(e) => changeLanguage(e.target.value as MinutesLanguage)}
             className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white"
           >
             <option value="fr">français</option>
